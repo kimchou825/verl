@@ -1639,6 +1639,17 @@ class FSDPEngineWithLMHead(FSDPEngine):
             return False
         if getattr(self.engine_config, "batch_invariant", False):
             return False
+        if getattr(self.engine_config, "use_fused_kernels", False) or getattr(
+            self.model_config, "use_fused_kernels", False
+        ):
+            if not getattr(self, "_token_split_fallback_logged", False):
+                logger.warning(
+                    "token_split.mode=%s is incompatible with use_fused_kernels=True; "
+                    "falling back to standard forward.",
+                    ts_cfg.mode,
+                )
+                self._token_split_fallback_logged = True
+            return False
         if (
             tu.get_non_tensor_data(data=micro_batch, key="distillation_use_topk", default=False)
             or tu.get_non_tensor_data(data=micro_batch, key="distillation_only", default=False)
@@ -1672,7 +1683,25 @@ class FSDPEngineWithLMHead(FSDPEngine):
             mode=ts_cfg.mode,
             keep_pred_boundary_active=ts_cfg.keep_pred_boundary_active,
         )
-        if plan.total_act == 0 or plan.total_det == 0 or plan.detach_ratio < ts_cfg.min_detach_ratio:
+        can_use_local = int(
+            plan.total_act > 0 and plan.total_det > 0 and plan.detach_ratio >= ts_cfg.min_detach_ratio
+        )
+        # Synchronize eligibility across all FSDP ranks so every rank executes the exact same
+        # forward/backward path (prevents NCCL hang if one rank gets a 0-tool micro-batch).
+        if torch.distributed.is_initialized():
+            flag = torch.tensor([can_use_local], dtype=torch.int32, device=micro_batch["input_ids"].values().device)
+            sync_group = None
+            device_mesh = getattr(self, "device_mesh", None)
+            if device_mesh is not None and hasattr(device_mesh, "mesh_dim_names"):
+                if "fsdp" in device_mesh.mesh_dim_names:
+                    sync_group = device_mesh.get_group("fsdp")
+                elif "dp" in device_mesh.mesh_dim_names:
+                    sync_group = device_mesh.get_group("dp")
+            torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MIN, group=sync_group)
+            can_use_global = int(flag.item())
+        else:
+            can_use_global = can_use_local
+        if can_use_global == 0:
             return None, plan
 
         input_ids_rmpad = micro_batch["input_ids"].values().unsqueeze(0)

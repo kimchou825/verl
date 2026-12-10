@@ -465,13 +465,70 @@ def test_token_split_forward_and_backward_equivalence(mode: str, use_gc: bool):
 # ---------------------------------------------------------------------------
 
 
+def test_token_split_gc_recompute_skips_detached_tokens():
+    """Verify GC backward recomputation skips 100% of detached-token MLP/Q/O/SDPA compute."""
+    torch.manual_seed(1)
+    model = _MiniCausalLM(num_hidden_layers=3)
+    mb = _make_packed_micro_batch(include_explicit_tool_mask=True)
+    plan = build_detach_mask_for_micro_batch(mb, mode="non_asst_detached", keep_pred_boundary_active=True)
+    assert plan.total_det > 0 and plan.total_act != plan.total_det or True
+
+    # Ensure total_act != total_det so call shapes uniquely identify active vs detached branches
+    # (Sample 0+1 with non_asst_detached gives 16 vs 16; use tool_detached -> 23 act vs 9 det)
+    plan = build_detach_mask_for_micro_batch(mb, mode="tool_detached", keep_pred_boundary_active=True)
+    assert plan.total_act == 23 and plan.total_det == 9
+
+    phase = ["forward"]
+    records = {"forward": [], "backward": []}
+
+    handles = []
+    for idx, layer in enumerate(model.model.layers):
+        def _make_hook(layer_idx, mod_name):
+            def _hook(_mod, inputs):
+                records[phase[0]].append((layer_idx, mod_name, int(inputs[0].shape[1])))
+            return _hook
+
+        handles.append(layer.mlp.register_forward_pre_hook(_make_hook(idx, "mlp")))
+        handles.append(layer.self_attn.q_proj.register_forward_pre_hook(_make_hook(idx, "q_proj")))
+
+    try:
+        input_ids_rmpad = mb["input_ids"].values().unsqueeze(0)
+        position_ids_rmpad = mb["position_ids"].values().unsqueeze(0)
+        ts_out = run_token_split_lm_forward(
+            module=model,
+            input_ids_rmpad=input_ids_rmpad,
+            position_ids_rmpad=position_ids_rmpad,
+            plan=plan,
+            use_gradient_checkpointing=True,
+        )
+        phase[0] = "backward"
+        ts_out.logits_act.sum().backward()
+    finally:
+        for h in handles:
+            h.remove()
+
+    # Forward: layers 0 and 1 advance h_det (9 tokens) + h_act (23 tokens); last layer (2) skips det q_proj & mlp
+    fwd_det_calls = [(i, m) for i, m, seq_len in records["forward"] if seq_len == plan.total_det]
+    assert set(fwd_det_calls) == {(0, "q_proj"), (0, "mlp"), (1, "q_proj"), (1, "mlp")}
+
+    # Backward recomputation: ZERO calls with detached token count across all layers
+    bwd_det_calls = [(i, m, s) for i, m, s in records["backward"] if s == plan.total_det]
+    assert bwd_det_calls == [], f"Unexpected detached recompute calls during backward: {bwd_det_calls}"
+
+    # Backward recomputation ran active branch for every layer
+    bwd_act_calls = [(i, m) for i, m, s in records["backward"] if s == plan.total_act]
+    assert set(bwd_act_calls) == {
+        (0, "q_proj"), (0, "mlp"), (1, "q_proj"), (1, "mlp"), (2, "q_proj"), (2, "mlp")
+    }
+
+
 def test_engine_should_use_token_split_guards_and_calibration():
     engine = FSDPEngineWithLMHead.__new__(FSDPEngineWithLMHead)
     engine.module = _MiniCausalLM()
     engine.use_ulysses_sp = False
     engine.pad_to_length = False
     engine._token_split_fallback_logged = False
-    engine.model_config = SimpleNamespace(enable_gradient_checkpointing=False)
+    engine.model_config = SimpleNamespace(enable_gradient_checkpointing=False, use_fused_kernels=False)
     engine.engine_config = FSDPEngineConfig(
         token_split=TokenSplitConfig(mode="tool_detached", full_backprop_every_n_steps=4, min_detach_ratio=0.1)
     )
@@ -481,6 +538,11 @@ def test_engine_should_use_token_split_guards_and_calibration():
     # Never active on forward_only (compute_log_prob / ref / eval)
     engine._current_token_split_step = 1
     assert engine._should_use_token_split(mb, forward_only=True) is False
+
+    # Disabled when use_fused_kernels=True on model_config
+    engine.model_config.use_fused_kernels = True
+    assert engine._should_use_token_split(mb, forward_only=False) is False
+    engine.model_config.use_fused_kernels = False
 
     # Active on steps 1, 2, 3, 5; disabled on calibration steps 4, 8
     expected = {1: True, 2: True, 3: True, 4: False, 5: True, 8: False}

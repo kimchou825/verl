@@ -314,10 +314,29 @@ def _project_qkv(
     return q, k, v
 
 
+def _project_kv_only(
+    attn: nn.Module,
+    h_norm: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    n_kv_heads: int,
+    head_dim: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run K/V projections, optional Qwen3 K-Norm, and RoPE on ``[1, S, D]`` (skipping Q)."""
+    bsz, seq_len, _ = h_norm.shape
+    k = attn.k_proj(h_norm).view(bsz, seq_len, n_kv_heads, head_dim)
+    v = attn.v_proj(h_norm).view(bsz, seq_len, n_kv_heads, head_dim)
+    if getattr(attn, "k_norm", None) is not None:
+        k = attn.k_norm(k)
+    k = k.transpose(1, 2)  # [1, n_kv_heads, S, head_dim]
+    v = v.transpose(1, 2)
+    k = _apply_rope_single(k, cos, sin)
+    return k, v
+
+
 def _token_split_decoder_layer_forward(
     layer: nn.Module,
     h_act: torch.Tensor,
-    h_det: torch.Tensor,
     cos_act: torch.Tensor,
     sin_act: torch.Tensor,
     cos_det: torch.Tensor,
@@ -326,21 +345,49 @@ def _token_split_decoder_layer_forward(
     n_heads: int,
     n_kv_heads: int,
     head_dim: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    det_holder: list[Optional[torch.Tensor]],
+    kv_det_cache: Optional[dict[str, Optional[tuple[torch.Tensor, torch.Tensor]]]] = None,
+    compute_det_next: bool = True,
+) -> torch.Tensor:
     """Token-split forward for a single HF decoder layer (Qwen2/Qwen3/Llama family).
 
     When invoked via ``layer(...)``, FSDP2 has already unsharded ``layer``'s parameters before this
-    function runs and will attach backward hooks to ``h_act_out`` and reshard afterward.
+    function runs and will attach backward hooks to ``h_act`` and reshard afterward.
+
+    Under gradient checkpointing (``kv_det_cache is not None``):
+      - **Forward pass** (``kv_det_cache["kv_det"] is None``): computes detached tokens under
+        ``torch.no_grad()``, advances ``det_holder[0]`` in-place (freeing the previous layer's
+        ``h_det`` immediately), and caches ONLY the compact GQA ``(k_det, v_det)`` pair.
+      - **Backward recomputation** (``kv_det_cache["kv_det"] is not None``): pops the cached
+        ``(k_det, v_det)`` (immediately freeing VRAM as backward sweeps top-to-bottom) and skips
+        100% of detached-token compute (no ``input_layernorm``, no Q/K/V projections, no detached
+        SDPA, no ``o_proj``, and no ``mlp`` on detached tokens).
     """
     attn = layer.self_attn
     device = h_act.device
     hidden_size = h_act.shape[-1]
     bsz = len(plan.per_sample_act_pos)
 
-    # 1. Detached Q/K/V (zero saved activations)
-    with torch.no_grad():
-        h_det_norm = layer.input_layernorm(h_det)
-        q_det, k_det, v_det = _project_qkv(attn, h_det_norm, cos_det, sin_det, n_heads, n_kv_heads, head_dim)
+    is_recompute = kv_det_cache is not None and kv_det_cache["kv_det"] is not None
+
+    # 1. Detached K/V (and Q if advancing h_det on forward); skipped entirely on GC recompute
+    q_det: Optional[torch.Tensor] = None
+    h_det: Optional[torch.Tensor] = None
+    if is_recompute:
+        assert kv_det_cache is not None and kv_det_cache["kv_det"] is not None
+        k_det, v_det = kv_det_cache["kv_det"]
+        kv_det_cache["kv_det"] = None
+    else:
+        h_det = det_holder[0]
+        assert h_det is not None, "det_holder[0] must contain detached hidden states on forward pass"
+        with torch.no_grad():
+            h_det_norm = layer.input_layernorm(h_det)
+            if compute_det_next and plan.total_det > 0:
+                q_det, k_det, v_det = _project_qkv(attn, h_det_norm, cos_det, sin_det, n_heads, n_kv_heads, head_dim)
+            else:
+                k_det, v_det = _project_kv_only(attn, h_det_norm, cos_det, sin_det, n_kv_heads, head_dim)
+        if kv_det_cache is not None:
+            kv_det_cache["kv_det"] = (k_det.detach(), v_det.detach())
 
     # 2. Active Q/K/V (full autograd)
     h_act_norm = layer.input_layernorm(h_act)
@@ -350,14 +397,16 @@ def _token_split_decoder_layer_forward(
     with torch.no_grad():
         k_base = torch.empty((1, n_kv_heads, plan.total_nnz, head_dim), device=device, dtype=k_act.dtype)
         v_base = torch.empty((1, n_kv_heads, plan.total_nnz, head_dim), device=device, dtype=v_act.dtype)
-        k_base.index_copy_(2, plan.det_idx, k_det.to(k_act.dtype))
-        v_base.index_copy_(2, plan.det_idx, v_det.to(v_act.dtype))
+        if plan.total_det > 0:
+            k_base.index_copy_(2, plan.det_idx, k_det.to(k_act.dtype))
+            v_base.index_copy_(2, plan.det_idx, v_det.to(v_act.dtype))
     k_full = k_base.index_copy(2, plan.act_idx, k_act)
     v_full = v_base.index_copy(2, plan.act_idx, v_act)
 
     # 4. Per-sample causal attention (prevents cross-sample leakage in packed micro-batches)
     act_attn_chunks: list[torch.Tensor] = []
     det_attn_chunks: list[torch.Tensor] = []
+    run_det_branch = (not is_recompute) and compute_det_next and (plan.total_det > 0)
 
     for b in range(bsz):
         s0 = int(plan.cu_seqlens[b].item())
@@ -376,33 +425,40 @@ def _token_split_decoder_layer_forward(
             out_act_b = token_split_sdpa(q_act_b, k_b, v_b, attn_mask=mask_act, is_causal=False)
             act_attn_chunks.append(out_act_b.transpose(1, 2).reshape(1, a1 - a0, n_heads * head_dim))
 
-        d0 = int(plan.cu_seqlens_det[b].item())
-        d1 = int(plan.cu_seqlens_det[b + 1].item())
-        if d1 > d0:
-            with torch.no_grad():
-                q_det_b = q_det[:, :, d0:d1, :]
-                det_pos_b = plan.per_sample_det_pos[b].unsqueeze(1)  # [L_det_b, 1]
-                mask_det = (k_pos <= det_pos_b).unsqueeze(0).unsqueeze(0)  # [1, 1, L_det_b, L_b]
-                out_det_b = token_split_sdpa(
-                    q_det_b, k_b.detach(), v_b.detach(), attn_mask=mask_det, is_causal=False
-                )
-                det_attn_chunks.append(out_det_b.transpose(1, 2).reshape(1, d1 - d0, n_heads * head_dim))
+        if run_det_branch:
+            d0 = int(plan.cu_seqlens_det[b].item())
+            d1 = int(plan.cu_seqlens_det[b + 1].item())
+            if d1 > d0:
+                assert q_det is not None
+                with torch.no_grad():
+                    q_det_b = q_det[:, :, d0:d1, :]
+                    det_pos_b = plan.per_sample_det_pos[b].unsqueeze(1)  # [L_det_b, 1]
+                    mask_det = (k_pos <= det_pos_b).unsqueeze(0).unsqueeze(0)  # [1, 1, L_det_b, L_b]
+                    out_det_b = token_split_sdpa(
+                        q_det_b, k_b.detach(), v_b.detach(), attn_mask=mask_det, is_causal=False
+                    )
+                    det_attn_chunks.append(out_det_b.transpose(1, 2).reshape(1, d1 - d0, n_heads * head_dim))
 
     # 5. Output projection + MLP on active tokens (full autograd)
     attn_out_act = torch.cat(act_attn_chunks, dim=1) if len(act_attn_chunks) > 1 else act_attn_chunks[0]
     h_act = h_act + attn.o_proj(attn_out_act)
     h_act = h_act + layer.mlp(layer.post_attention_layernorm(h_act))
 
-    # 6. Output projection + MLP on detached tokens (zero saved activations)
-    with torch.no_grad():
-        if det_attn_chunks:
-            attn_out_det = torch.cat(det_attn_chunks, dim=1) if len(det_attn_chunks) > 1 else det_attn_chunks[0]
-            h_det = h_det + attn.o_proj(attn_out_det)
-            h_det = h_det + layer.mlp(layer.post_attention_layernorm(h_det))
+    # 6. Output projection + MLP on detached tokens (forward only, zero saved activations)
+    if not is_recompute:
+        if run_det_branch and det_attn_chunks:
+            assert h_det is not None
+            with torch.no_grad():
+                attn_out_det = torch.cat(det_attn_chunks, dim=1) if len(det_attn_chunks) > 1 else det_attn_chunks[0]
+                h_det_next = h_det + attn.o_proj(attn_out_det)
+                h_det_next = h_det_next + layer.mlp(layer.post_attention_layernorm(h_det_next))
+                det_holder[0] = h_det_next.detach()
+        elif compute_det_next:
+            det_holder[0] = h_act.new_empty((1, 0, hidden_size)).detach()
         else:
-            h_det = h_det.new_empty((1, 0, hidden_size))
+            det_holder[0] = None
 
-    return h_act, h_det.detach()
+    return h_act
 
 
 def unwrap_causal_lm(module: nn.Module) -> nn.Module:
@@ -478,15 +534,20 @@ def run_token_split_lm_forward(
     # backward recomputation invoke `nn.Module.__call__` (firing every FSDP2 pre/post hook) while
     # always restoring the original `forward` method immediately afterward.
     layers = list(backbone.layers)
+    num_layers = len(layers)
     saved_root_forward = module.__dict__.get("forward", None)
     had_root_forward = "forward" in module.__dict__
 
-    def _make_layer_fwd(target_layer: nn.Module):
-        def _layer_fwd(h_act, h_det, cos_act, sin_act, cos_det, sin_det):
+    def _make_layer_fwd(
+        target_layer: nn.Module,
+        det_holder: list[Optional[torch.Tensor]],
+        kv_det_cache: Optional[dict[str, Optional[tuple[torch.Tensor, torch.Tensor]]]],
+        compute_det_next: bool,
+    ):
+        def _layer_fwd(h_act, cos_act, sin_act, cos_det, sin_det):
             return _token_split_decoder_layer_forward(
                 target_layer,
                 h_act,
-                h_det,
                 cos_act,
                 sin_act,
                 cos_det,
@@ -495,44 +556,49 @@ def run_token_split_lm_forward(
                 n_heads=n_heads,
                 n_kv_heads=n_kv_heads,
                 head_dim=head_dim,
+                det_holder=det_holder,
+                kv_det_cache=kv_det_cache,
+                compute_det_next=compute_det_next,
             )
 
         return _layer_fwd
 
-    def _call_layer_with_hooks(target_layer: nn.Module, layer_fwd, h_act, h_det, cos_act, sin_act, cos_det, sin_det):
+    def _call_layer_with_hooks(target_layer: nn.Module, layer_fwd, h_act, cos_act, sin_act, cos_det, sin_det):
         had_fwd = "forward" in target_layer.__dict__
         orig_fwd = target_layer.__dict__.get("forward", None)
         target_layer.forward = layer_fwd
         try:
-            return target_layer(h_act, h_det, cos_act, sin_act, cos_det, sin_det)
+            return target_layer(h_act, cos_act, sin_act, cos_det, sin_det)
         finally:
             if had_fwd:
                 target_layer.forward = orig_fwd
             else:
                 target_layer.__dict__.pop("forward", None)
 
-    def _root_token_split_forward():
+    def _root_token_split_forward(input_ids_in: torch.Tensor, pos_in: torch.Tensor):
         # Single embed_tokens call preserves 1:1 FSDP2 collective count with standard forward.
-        h_all = backbone.embed_tokens(input_ids_rmpad)  # [1, total_nnz, D]
+        h_all = backbone.embed_tokens(input_ids_in)  # [1, total_nnz, D]
         with torch.no_grad():
-            cos_full, sin_full = backbone.rotary_emb(h_all, pos_1d)
+            cos_full, sin_full = backbone.rotary_emb(h_all, pos_in)
             cos_act = cos_full[:, plan.act_idx, :]
             sin_act = sin_full[:, plan.act_idx, :]
             cos_det = cos_full[:, plan.det_idx, :]
             sin_det = sin_full[:, plan.det_idx, :]
 
         h_act = h_all[:, plan.act_idx, :]
-        h_det = h_all[:, plan.det_idx, :].detach()
+        det_holder: list[Optional[torch.Tensor]] = [h_all[:, plan.det_idx, :].detach()]
+        do_gc = bool(use_gradient_checkpointing and torch.is_grad_enabled())
 
-        for layer in layers:
-            layer_fwd = _make_layer_fwd(layer)
-            if use_gradient_checkpointing and torch.is_grad_enabled():
-                h_act, h_det = checkpoint(
+        for layer_idx, layer in enumerate(layers):
+            compute_det_next = layer_idx < (num_layers - 1)
+            kv_det_cache = {"kv_det": None} if do_gc else None
+            layer_fwd = _make_layer_fwd(layer, det_holder, kv_det_cache, compute_det_next)
+            if do_gc:
+                h_act = checkpoint(
                     _call_layer_with_hooks,
                     layer,
                     layer_fwd,
                     h_act,
-                    h_det,
                     cos_act,
                     sin_act,
                     cos_det,
@@ -540,17 +606,18 @@ def run_token_split_lm_forward(
                     use_reentrant=False,
                 )
             else:
-                h_act, h_det = _call_layer_with_hooks(
-                    layer, layer_fwd, h_act, h_det, cos_act, sin_act, cos_det, sin_det
+                h_act = _call_layer_with_hooks(
+                    layer, layer_fwd, h_act, cos_act, sin_act, cos_det, sin_det
                 )
 
+        det_holder[0] = None
         h_act_norm = backbone.norm(h_act)
         logits_act = lm.lm_head(h_act_norm).squeeze(0)  # [total_act, vocab_size]
         return SimpleNamespace(logits_act=logits_act)
 
     try:
         module.forward = _root_token_split_forward
-        return module()
+        return module(input_ids_rmpad, pos_1d)
     finally:
         if had_root_forward:
             module.forward = saved_root_forward
