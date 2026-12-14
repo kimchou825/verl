@@ -15,13 +15,16 @@
 """Select and update the CPU AdamW coordinates needed to publish a BF16 policy."""
 
 import math
+import sys
 from dataclasses import dataclass
+from functools import cache
+from pathlib import Path
 
 import torch
 from torch.distributed.tensor import DTensor
 from torch.optim._functional import adamw
 
-# Bound temporary FP64 workspace even for the embedding and output projections.
+# Indices are local to the same chunk during preparation and publication.
 CHUNK = 2**22
 
 
@@ -54,9 +57,49 @@ def candidate_mask(weight, avg, avg_sq, step, group):
     return (lo.bfloat16().view(torch.int16) != original) | (hi.bfloat16().view(torch.int16) != original)
 
 
+@cache
+def candidate_kernel():
+    from torch.utils.cpp_extension import load
+
+    flags = ["-O3", "-ffp-contract=off", "-fno-math-errno"]
+    if sys.platform == "linux" and torch.backends.openmp.is_available():
+        flags.extend(["-fopenmp", "-march=native"])
+    return load(
+        name="verl_bf16_candidates",
+        sources=[str(Path(__file__).with_suffix(".cpp"))],
+        extra_cflags=flags,
+    )
+
+
 @torch.no_grad()
 def prepare_shard(param, state, group):
-    """Pack each local FP32 shard in bounded chunks, before backward."""
+    """Scan each FP32 shard once, packing only possible BF16 changes."""
+    weight = local(param).reshape(-1).contiguous()
+    m = local(state["exp_avg"]).reshape(-1).contiguous() if state else None
+    v = local(state["exp_avg_sq"]).reshape(-1).contiguous() if state else None
+    step = int(state["step"].item()) + 1 if state else 1
+    b1, b2 = group["betas"]
+    d = math.sqrt(1 - b2**step)
+    args = (
+        b1,
+        b2,
+        (group["eps"] * d) ** 2,
+        (1 - b1) ** 2 / (1 - b2),
+        group["lr"] * d / (1 - b1**step),
+        1 - group["lr"] * group["weight_decay"],
+    )
+    kernel = candidate_kernel()
+    packed = []
+    for start in range(0, weight.numel(), CHUNK):
+        part = slice(start, start + CHUNK)
+        tensors = kernel.pack(weight[part], m[part] if state else None, v[part] if state else None, *args)
+        packed.append(Candidates(*tensors))
+    return packed
+
+
+@torch.no_grad()
+def reference_shard(param, state, group):
+    """Evaluate the tensor expression on the same inputs for verification."""
     weight = local(param)
     if weight.device.type != "cpu" or weight.dtype != torch.float32:
         raise ValueError("Expected FP32 CPU parameters under FSDP2 CPUOffloadPolicy")

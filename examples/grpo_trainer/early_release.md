@@ -1,6 +1,6 @@
-# 实验二 · 同步 GRPO 提前发布 BF16 采样权重
+# 同步 GRPO 提前发布 BF16 采样权重
 
-本实验测量 CPU AdamW 的更新有多少能放到下一轮采样期间完成。主指标是相同卡数、训练配置下的整步时间。用 `serial` 和 `overlap` 分离调度收益，再和最快的原生或融合实现比较。
+实验二测量 CPU AdamW 的更新有多少能放到下一轮采样期间完成。实验三测量融合候选筛选的耗时和训练吞吐。主指标是相同卡数、训练配置下的整步时间。用 `serial` 和 `overlap` 分离调度收益，再和最快的原生或融合实现比较。
 
 ## 在单张 H20 上运行
 
@@ -15,11 +15,11 @@ export TEST_FILE=/data02/zhoujing/gsm8k/test.parquet
 export THREADS=16
 run=examples/grpo_trainer/run_early_release.sh
 report=examples/grpo_trainer/summarize_early_release.py
-STEPS=2 bash "$run" verify 2>&1 | tee verify.log
+STEPS=3 bash "$run" verify 2>&1 | tee verify.log
 python3 "$report" verify.log
 ```
 
-确认两个更新都有日志、每步 32 条回答、梯度有效且逐位核对通过，再运行计时组。若出现 BF16 差异，停止该次实验，保留报错步和日志。后台核对完成前，采样可能已经开始。核对失败会在再次读取训练权重或最后一次等待时抛出异常，该次运行的数据不能用于比较。
+确认每步都有更新日志和 32 条回答，包含非零梯度和更新后的动量，且逐位核对通过，再运行计时组。若出现 BF16 差异，停止该次实验，保留报错步和日志。后台核对完成前，采样可能已经开始。核对失败会在再次读取训练权重或最后一次等待时抛出异常，该次运行的数据不能用于比较。
 
 ```bash
 for mode in serial overlap native tuned; do
@@ -43,7 +43,7 @@ python3 "$report" cpuadam.log > cpuadam.jsonl
 | `tuned` | THREADS 线程 PyTorch AdamW，veRL 默认导出 |
 | `cpuadam` | DeepSpeed CPUAdam 的 AdamW 模式，veRL 默认导出 |
 | `serial` | 先完整更新 FP32 主权重，再刷新独立的 BF16 副本 |
-| `verify` | 提前发布，后台用完整更新的结果逐位检查每个 BF16 参数 |
+| `verify` | 在同一份状态上逐位比较两种筛选结果，再核对发布的 BF16 参数和完整更新的结果 |
 | `overlap` | 和 verify 同样的计算顺序，关闭逐位检查用于计时 |
 
 ## 权重和梯度的流向
@@ -52,6 +52,18 @@ python3 "$report" cpuadam.log > cpuadam.jsonl
 2. 采样时，CPU 根据当前主权重、动量和下一次更新的学习率计算单个参数的更新区间。若区间两端舍入到同一原始 BF16 值，则该参数可以等后台处理。其余参数的索引、权重和两份动量按块打包，每个候选占 16 字节。区间使用实数上界并向外扩展以留出浮点舍入余量，实际数值一致性由 verify 模式检查。
 3. 反向计算和全局梯度裁剪完成后，取出候选位置的真实梯度，在打包的副本上执行 AdamW，写回 BF16 采样副本。veRL 仍向 vLLM 发送完整模型。
 4. 后台线程用同一份梯度对全量 FP32 主权重和动量做一次完整更新，再准备下一轮候选。下一次训练端读权重、保存检查点和训练结束时都等待完整更新。候选在临时副本和主权重上各算一次，重复计算的代价计入总时间。
+
+## 实验三 · CPU 候选筛选
+
+`verify` 和 `overlap` 通过 PyTorch 编译 C++ 扩展，需要 C++ 编译器及 Ninja。在启用 OpenMP 的 Linux PyTorch 环境下，扩展按当前 CPU 的指令集编译，线程数由 `THREADS` 指定。首次加载会编译并缓存扩展，可先在相同环境运行以下测试。
+
+```bash
+OMP_NUM_THREADS=16 python3 -m pytest -q tests/workers/test_early_release_on_cpu.py
+```
+
+原实现逐项计算全块的 FP64 更新范围，生成掩码，再按索引读取主权重和动量。融合实现将每块分成 32,768 个元素的小段。每个线程每次处理 256 个元素，在这一批开始前选好两份动量的读地址。第一步还没有动量时，共用一小段全零数据。这样编译器能用一条向量指令同时计算多个参数的更新范围。中心值用 FP32，半径用 FP64，两端各向外移动一个 FP32 可表示值，再由 PyTorch 的 BF16 转换函数判断。线程只需保留这 256 个判断结果，命中的索引和三项数值暂存在各段自己的数组中。根据各段命中数确定写入位置，按原始索引顺序合并候选。反向传播、梯度裁剪、候选更新和后台完整 AdamW 沿用原路径。
+
+`verify` 对每个张量先运行融合实现，再运行原来的 PyTorch 表达式。日志中 `fused_s` 和 `reference_s` 分别累加两条路径的时间，两者都包含打包。逐位比较索引、权重和两份动量后，再用候选计算并发布策略。此时 `prepare_s` 包含两次筛选和比较。用 `overlap` 测量正式训练时的准备等待和整步耗时。
 
 ## 如何读日志
 

@@ -21,7 +21,7 @@ from time import perf_counter
 import torch
 from torch.optim._functional import adamw
 
-from .bf16_candidates import local, patch_shard, prepare_shard
+from .bf16_candidates import candidate_kernel, local, patch_shard, prepare_shard, reference_shard
 
 
 class EarlyReleaseAdamW(torch.optim.AdamW):
@@ -70,12 +70,31 @@ class EarlyReleaseAdamW(torch.optim.AdamW):
 
     @torch.no_grad()
     def _prepare(self):
+        candidate_kernel()
         start = perf_counter()
         packed = {}
+        fused_s = reference_s = 0.0
         for group in self.param_groups:
             for p in group["params"]:
-                packed[p] = prepare_shard(p, self.state.get(p), group)
-        return packed, start, perf_counter()
+                state = self.state.get(p)
+                if self.verify:
+                    begin = perf_counter()
+                packed[p] = prepare_shard(p, state, group)
+                if self.verify:
+                    split = perf_counter()
+                    reference = reference_shard(p, state, group)
+                    end = perf_counter()
+                    fused_s += split - begin
+                    reference_s += end - split
+                    for actual, expected in zip(packed[p], reference, strict=True):
+                        for name, tensor in vars(actual).items():
+                            if not torch.equal(tensor.view(torch.int32), getattr(expected, name).view(torch.int32)):
+                                raise RuntimeError(
+                                    f"Packed {name} differs from the reference at update {self._iteration + 1}"
+                                )
+                    del reference
+        timings = {"fused_s": fused_s, "reference_s": reference_s} if self.verify else {}
+        return packed, start, perf_counter(), timings
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -90,7 +109,7 @@ class EarlyReleaseAdamW(torch.optim.AdamW):
         if self.overlap:
             if self._preparation is None:
                 raise RuntimeError("Expected one optimizer step per synchronous rollout")
-            packed, prepare_start, prepare_end = self._preparation.result()
+            packed, prepare_start, prepare_end, timings = self._preparation.result()
             self._preparation = None
         ready = perf_counter()
         jobs = []
@@ -118,6 +137,7 @@ class EarlyReleaseAdamW(torch.optim.AdamW):
             return
         self._stats = {
             "optimizer_start": start,
+            **timings,
             "prepare_start": prepare_start,
             "prepare_end": prepare_end,
             "prepare_s": prepare_end - prepare_start,

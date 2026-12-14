@@ -343,6 +343,7 @@ verl = [
   "trainer/config/*.yaml",
   "trainer/config/*/*.yaml",
   "experimental/*/config/*.yaml",
+  "workers/engine/fsdp/bf16_candidates.cpp",
 ]
 
 # One universal uv.lock: `uv lock` resolves every extra; conflicting extras

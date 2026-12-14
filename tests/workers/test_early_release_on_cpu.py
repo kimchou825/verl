@@ -32,6 +32,32 @@ def make_optimizer(model, execution="overlap"):
     return EarlyReleaseAdamW(model.parameters(), **OPTIONS, execution=execution)
 
 
+@pytest.mark.parametrize("step", [0, 1, 99])
+def test_fused_candidates_match_reference_across_tiles_and_chunks(step, monkeypatch):
+    monkeypatch.setattr(bf16_candidates, "CHUNK", 131072)
+    rng = torch.Generator().manual_seed(111)
+    weight = torch.randn(131072 + 31, generator=rng) * 0.02
+    weight[:4] = torch.tensor([0.0, -0.0, 2**-7, -(2**-7)])
+    # Values at and around BF16 rounding midpoints, including a tile boundary.
+    midpoint = 2**-6 + 2**-14
+    weight[32760:32777] = midpoint + torch.arange(-8, 9) * (2**-29)
+    weight[131070:131074] = torch.tensor([midpoint, -midpoint, 1e-9, -1e-9])
+    state = {}
+    if step:
+        state = {
+            "step": torch.tensor(float(step)),
+            "exp_avg": torch.randn(weight.shape, generator=rng) * 1e-4,
+            "exp_avg_sq": torch.rand(weight.shape, generator=rng) * 1e-8,
+        }
+    group = {**OPTIONS, "eps": 1e-8}
+    packed = bf16_candidates.prepare_shard(weight, state, group)
+    reference = bf16_candidates.reference_shard(weight, state, group)
+    assert len(packed) == 2
+    for actual, expected in zip(packed, reference, strict=True):
+        for name, value in vars(actual).items():
+            assert torch.equal(value.view(torch.int32), getattr(expected, name).view(torch.int32))
+
+
 @pytest.mark.parametrize("execution", ["serial", "overlap"])
 def test_matches_dense_across_steps_and_scheduler(execution, monkeypatch):
     monkeypatch.setattr(bf16_candidates, "CHUNK", 512)
