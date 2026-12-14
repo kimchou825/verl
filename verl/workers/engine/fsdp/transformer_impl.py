@@ -43,6 +43,7 @@ from verl.utils.tensor.seqlen_balancing import ceildiv
 from verl.utils.tensor.torch_functional import logprobs_from_logits
 from verl.workers.config import CheckpointConfig, FSDPEngineConfig, FSDPOptimizerConfig, HFModelConfig
 from verl.workers.config.model import resolve_fused_kernel_backend
+from verl.workers.engine.fsdp.early_release import EarlyReleaseAdamW
 from verl.workers.engine.fsdp.models.monkey_patch import apply_monkey_patch
 from verl.workers.engine.fsdp.utils.activation_offload import enable_activation_offloading
 from verl.workers.engine.fsdp.utils.checkpoint_manager import FSDPCheckpointManager
@@ -516,6 +517,10 @@ class FSDPEngine(BaseEngine):
         from verl.workers.config.optimizer import build_optimizer
 
         optimizer = build_optimizer(module.parameters(), self.optimizer_config)
+        if isinstance(optimizer, EarlyReleaseAdamW):
+            if not self._uses_fsdp2_cpu_offload_policy or self._autocast_dtype != torch.bfloat16 or self._is_lora:
+                raise ValueError("EarlyReleaseAdamW requires full-parameter BF16 FSDP2 with offload_policy=True")
+            optimizer.total_steps = self.optimizer_config.total_training_steps
 
         return optimizer
 
@@ -592,12 +597,17 @@ class FSDPEngine(BaseEngine):
         self.optimizer = optimizer
         self.lr_scheduler = lr_scheduler
 
+    def _wait_for_master(self):
+        if isinstance(self.optimizer, EarlyReleaseAdamW):
+            self.optimizer.wait_for_master()
+
     def train_mode(self, **kwargs):
         """
         Return a context manager that switches to training mode with FSDP-specific handling.
 
         Includes parameter and optimizer offload entry/exit.
         """
+        self._wait_for_master()
         return EngineTrainModeCtx(self, **kwargs)
 
     def eval_mode(self, **kwargs):
@@ -606,6 +616,7 @@ class FSDPEngine(BaseEngine):
 
         Includes activation offload entry/exit.
         """
+        self._wait_for_master()
         return EngineEvalModeCtx(self, **kwargs)
 
     def get_data_parallel_rank(self):
@@ -789,6 +800,8 @@ class FSDPEngine(BaseEngine):
             if not torch.isfinite(grad_norm):
                 print(f"WARN: grad_norm is not finite: {grad_norm}")
                 self.optimizer.zero_grad()
+                if isinstance(self.optimizer, EarlyReleaseAdamW):
+                    self.optimizer.reset_policy()
             else:
                 self.optimizer.step()
 
@@ -864,6 +877,7 @@ class FSDPEngine(BaseEngine):
         """
         Save FSDP checkpoint, handling parameter offload as needed.
         """
+        self._wait_for_master()
         origin_module_device = next(self.module.parameters()).device.type
         if (self._is_offload_param or origin_module_device == "cpu") and not getattr(
             self, "_uses_fsdp2_cpu_offload_policy", False
@@ -886,6 +900,8 @@ class FSDPEngine(BaseEngine):
         """
         import torch
 
+        if isinstance(self.optimizer, EarlyReleaseAdamW):
+            self.optimizer.reset_policy()
         if self._is_offload_param:
             load_fsdp_model_to_gpu(self.module)
 
@@ -914,7 +930,10 @@ class FSDPEngine(BaseEngine):
         _needs_staging = fsdp_version(self.module) == 1
         if _needs_staging and not self._uses_fsdp2_cpu_offload_policy:
             load_fsdp_model_to_gpu(self.module)
-        params = self.module.state_dict()
+        if isinstance(self.optimizer, EarlyReleaseAdamW):
+            params = self.optimizer.rollout_weights(self.module)
+        else:
+            params = self.module.state_dict()
         params = convert_weight_keys(params, getattr(self.module, "_fsdp_wrapped_module", self.module))
         if _needs_staging and self._is_offload_param:
             offload_fsdp_model_to_cpu(self.module)
@@ -962,6 +981,8 @@ class FSDPEngine(BaseEngine):
         return hf_delta_export(gen, self._delta_shard_snap, self._hf_delta_entry), None
 
     def get_per_tensor_param(self, layered_summon=False, base_sync_done=False, **kwargs):
+        if isinstance(getattr(self, "optimizer", None), EarlyReleaseAdamW):
+            kwargs["rollout_weights"] = self.optimizer.rollout_weights(self.module)
         per_tensor_param, peft_config = self._get_per_tensor_param(
             layered_summon=layered_summon, base_sync_done=base_sync_done, **kwargs
         )
@@ -1022,6 +1043,8 @@ class FSDPEngine(BaseEngine):
                 # materialized while the context is still open (inside the generator).
                 # Materializing after exit silently sends base weights without adapters.
                 return self._merged_lora_per_tensor_param(), None
+        elif "rollout_weights" in kwargs:
+            params = kwargs["rollout_weights"]
         else:
             params = self.module.state_dict()
 
