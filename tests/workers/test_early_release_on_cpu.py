@@ -276,3 +276,20 @@ def test_summary_uses_previous_update_and_current_preparation():
     assert second["master_during_sample_s"] == 7
     assert second["master_during_tail_s"] == 2
     assert second["prepare_during_tail_s"] == 3
+
+
+def test_peer_patch_preserves_bf16_bits_and_chunk_offsets():
+    kernel = bf16_candidates.candidate_kernel()
+    offset = 65537
+    policy = torch.zeros(offset + 66000, dtype=torch.bfloat16)
+    peer = policy.clone()
+    idx = torch.arange(66000, dtype=torch.int32)
+    new = torch.ones(len(idx), dtype=torch.bfloat16)
+    new[::2] = 0.0
+    new[4] = -0.0
+    patch = kernel.publish(policy, idx, new, offset)
+    assert patch.shape == (33001, 3)
+    kernel.apply_peer(peer, patch)
+    assert torch.equal(peer.view(torch.int16), policy.view(torch.int16))
+    assert torch.equal(peer[offset:].view(torch.int16), new.view(torch.int16))
+    assert kernel.publish(policy, idx, new, offset).numel() == 0

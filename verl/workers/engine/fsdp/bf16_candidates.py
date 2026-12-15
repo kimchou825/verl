@@ -117,7 +117,7 @@ def reference_shard(param, state, group):
 
 
 @torch.no_grad()
-def patch_shard(policy, packed, grad, step, group):
+def patch_shard(policy, packed, grad, step, group, changes=None):
     """Consume a packed copy once. The supplied gradient has already been clipped."""
     gradient = local(grad).reshape(-1)
     target = policy.view(-1)
@@ -145,4 +145,10 @@ def patch_shard(policy, packed, grad, step, group):
             fused=False,
             foreach=False,
         )
-        target[start : start + CHUNK][idx] = block.weight.bfloat16()
+        next_values = block.weight.bfloat16()
+        if changes is None:
+            target[start : start + CHUNK][idx] = next_values
+        else:
+            patch = candidate_kernel().publish(target, idx, next_values, start)
+            if len(patch):
+                changes.append(patch)

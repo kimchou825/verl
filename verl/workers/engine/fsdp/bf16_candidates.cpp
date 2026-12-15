@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <optional>
 #include <tuple>
@@ -125,8 +126,68 @@ auto pack(const at::Tensor& weight, const std::optional<at::Tensor>& avg,
     });
     return std::make_tuple(indices, weights, means, squares);
 }
+
+// A change is one shard-local int32 position and the new BF16 bits.
+// Use three consecutive 16-bit words so records have no alignment padding.
+at::Tensor publish(at::Tensor policy, const at::Tensor& indices,
+                   const at::Tensor& values, int64_t offset) {
+    const auto n = indices.numel();
+    TORCH_CHECK(policy.is_cpu() && policy.is_contiguous() && indices.is_cpu() &&
+                indices.is_contiguous() && values.is_cpu() && values.is_contiguous() &&
+                values.numel() == n && offset >= 0 &&
+                policy.numel() <= std::numeric_limits<int32_t>::max());
+    auto* dst = policy.data_ptr<c10::BFloat16>();
+    const auto* idx = indices.const_data_ptr<int32_t>();
+    const auto* src = values.const_data_ptr<c10::BFloat16>();
+    auto packed = at::empty({n, 3}, at::kShort);
+    auto* out = packed.data_ptr<int16_t>();
+    const auto tiles = (n + tile_size - 1) / tile_size;
+    std::vector<int64_t> counts(tiles);
+    at::parallel_for(0, tiles, 1, [&](int64_t first, int64_t last) {
+        for (auto t = first; t < last; ++t) {
+            const auto begin = t * tile_size;
+            const auto end = std::min(n, begin + tile_size);
+            auto pos = begin;
+            for (auto i = begin; i < end; ++i) {
+                const auto j = offset + idx[i];
+                if (dst[j].x != src[i].x) {
+                    dst[j] = src[i];
+                    out[3 * pos] = static_cast<int16_t>(j);
+                    out[3 * pos + 1] = static_cast<int16_t>(j >> 16);
+                    out[3 * pos + 2] = std::bit_cast<int16_t>(src[i].x);
+                    ++pos;
+                }
+            }
+            counts[t] = pos - begin;
+        }
+    });
+    int64_t size = 0;
+    for (int64_t t = 0; t < tiles; ++t) {
+        if (counts[t] && size != t * tile_size) {
+            std::memmove(out + 3 * size, out + 3 * t * tile_size, 6 * counts[t]);
+        }
+        size += counts[t];
+    }
+    return packed.narrow(0, 0, size);
+}
+
+void apply_peer(at::Tensor policy, const at::Tensor& packed) {
+    TORCH_CHECK(policy.is_cpu() && policy.is_contiguous() && packed.is_cpu() &&
+                packed.is_contiguous() && packed.dim() == 2 && packed.size(1) == 3);
+    auto* dst = policy.data_ptr<c10::BFloat16>();
+    const auto* in = packed.const_data_ptr<int16_t>();
+    at::parallel_for(0, packed.size(0), tile_size, [&](int64_t start, int64_t end) {
+        for (auto i = start; i < end; ++i) {
+            const auto j = static_cast<uint16_t>(in[3 * i]) |
+                           (static_cast<uint32_t>(static_cast<uint16_t>(in[3 * i + 1])) << 16);
+            dst[j].x = std::bit_cast<uint16_t>(in[3 * i + 2]);
+        }
+    });
+}
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
+    module.def("publish", &publish, pybind11::call_guard<pybind11::gil_scoped_release>());
+    module.def("apply_peer", &apply_peer, pybind11::call_guard<pybind11::gil_scoped_release>());
     module.def("pack", &pack, pybind11::call_guard<pybind11::gil_scoped_release>());
 }

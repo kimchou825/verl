@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run from the veRL checkout in an environment with its FSDP and vLLM dependencies.
 set -euo pipefail
-mode=${1:?Choose native, tuned, cpuadam, serial, verify or overlap}
+mode=${1:?Choose native, tuned, cpuadam, serial, verify, overlap, delta or verify_delta}
 shift
 export PYTHONPATH="$PWD:${PYTHONPATH:-}"
 export OMP_NUM_THREADS=${THREADS:-16}
@@ -13,11 +13,12 @@ case "$mode" in
     cpuadam)
         options+=("$optim.optimizer_impl=examples.grpo_trainer.early_release_cpu_adam"
                   "$optim.optimizer=ShardedCPUAdam") ;;
-    serial|verify|overlap)
+    serial|verify|overlap|delta|verify_delta)
         execution=overlap
         verify=false
         if [[ $mode == serial ]]; then execution=serial; fi
-        if [[ $mode == verify ]]; then verify=true; fi
+        if [[ $mode == delta || $mode == verify_delta ]]; then execution=delta; fi
+        if [[ $mode == verify || $mode == verify_delta ]]; then verify=true; fi
         options+=("$optim.optimizer_impl=verl.workers.engine.fsdp.early_release"
                   "$optim.optimizer=EarlyReleaseAdamW"
                   "$optim.override_optimizer_config={execution:$execution,verify:$verify}") ;;

@@ -22,6 +22,7 @@ import torch
 from torch.optim._functional import adamw
 
 from .bf16_candidates import candidate_kernel, local, patch_shard, prepare_shard, reference_shard
+from .peer_policy import PeerPolicy
 
 
 class EarlyReleaseAdamW(torch.optim.AdamW):
@@ -35,9 +36,10 @@ class EarlyReleaseAdamW(torch.optim.AdamW):
         super().__init__(
             params, lr=lr, betas=tuple(betas), weight_decay=weight_decay, eps=eps, foreach=False, fused=False
         )
-        if execution not in ("serial", "overlap"):
-            raise ValueError("execution must be serial or overlap")
-        self.overlap = execution == "overlap"
+        if execution not in ("serial", "overlap", "delta"):
+            raise ValueError("execution must be serial, overlap or delta")
+        self.overlap = execution != "serial"
+        self.peer = PeerPolicy() if execution == "delta" else None
         self.verify = verify
         self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="policy-adamw")
         self._update = None
@@ -60,8 +62,20 @@ class EarlyReleaseAdamW(torch.optim.AdamW):
                 if p not in self._policy:
                     if local(p).dtype != torch.float32 or local(p).device.type != "cpu":
                         raise ValueError("EarlyReleaseAdamW requires FP32 CPU shards")
-                    self._policy[p] = p.detach().bfloat16().contiguous()
-                self._export[name] = self._policy[p]
+                    if self.peer is not None:
+                        self._policy[p] = self.peer.seed(p)
+                    else:
+                        policy = torch.empty_like(
+                            p.detach(),
+                            dtype=torch.bfloat16,
+                            memory_format=torch.contiguous_format,
+                            pin_memory=local(p).is_pinned(),
+                        )
+                        self._policy[p] = policy.copy_(p.detach())
+                self._export[name] = self.peer.full[p] if self.peer is not None else self._policy[p]
+        if self.peer is not None and self.verify:
+            self.wait_for_master()
+            self.peer.verify(self._iteration)
         # Weight sync follows the scheduler, so these are the next step's hyperparameters.
         last_update = self.total_steps > 0 and self._iteration >= self.total_steps
         if self.overlap and self._preparation is None and not last_update:
@@ -125,7 +139,8 @@ class EarlyReleaseAdamW(torch.optim.AdamW):
                 grad = local(p.grad).detach()
                 if self.overlap:
                     blocks = packed.pop(p)
-                    patch_shard(local(self._policy[p]), blocks, grad, n, group)
+                    changes = self.peer.changes[p] if self.peer is not None else None
+                    patch_shard(local(self._policy[p]), blocks, grad, n, group, changes)
                     candidates += sum(block.indices.numel() for block in blocks)
                 elements += grad.numel()
                 jobs.append((p, grad, state, options))
@@ -147,6 +162,8 @@ class EarlyReleaseAdamW(torch.optim.AdamW):
             "elements": elements,
         }
         self._update = self._worker.submit(self._update_master, jobs)
+        if self.peer is not None:
+            self.peer.exchange(self._iteration)
 
     @torch.no_grad()
     def _update_master(self, jobs):
@@ -202,6 +219,8 @@ class EarlyReleaseAdamW(torch.optim.AdamW):
         if self._preparation is not None:
             self._preparation.result()
             self._preparation = None
+        if self.peer is not None:
+            self.peer.clear()
         self._policy.clear()
         self._export = None
 

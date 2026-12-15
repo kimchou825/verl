@@ -74,3 +74,25 @@ OMP_NUM_THREADS=16 python3 -m pytest -q tests/workers/test_early_release_on_cpu.
 - `master_s` 是更新全部主权重的耗时。`master_wait_s` 是训练端实际等待后台的时间，在 verify 模式中可能含核对时间。
 - `tail_s` 是第 26 条到第 32 条回答完成的时间差。完成时间取自单轮回答返回后、计算奖励前。采样区间从提交前到最后一条回答返回，包含调度和分词。
 - 第 t 轮的 `master_during_sample_s` 和 `master_during_tail_s` 分别为上轮完整更新与本轮采样、长尾的时间交集。`prepare_during_sample_s` 和 `prepare_during_tail_s` 则用本轮候选准备区间计算。第一轮没有上轮更新。区间交集描述同时发生的工作量，实际节省时间由整步计时给出。
+
+## 两机各一张 GPU 的策略更新
+
+在两个 FSDP2 训练进程各自与单卡 vLLM 共卡的场景，`delta` 与 `overlap` 运行同一个提前发布优化器。两者都在 CPU 上保留 BF16 采样权重，并在训练读取主权重之前等完整 AdamW 结束。
+
+- `overlap` 保留本地分片的锁页属性。每轮把本地分片搬上 GPU 后通过全量聚合恢复各张量。
+- `delta` 初次同步时沿第 0 维聚合两个等长分片，在每端的锁页主存中保留完整 BF16 张量。以 Qwen2.5-7B-Instruct 为例，每端多保存 7.09 GiB 对端数据，此外还需要打包和通信空间。每次写回候选时，C++ 内核按位比较旧值与新值，把真正变化的分片内位置和 BF16 值记录为 6 字节。两端先交换长度，再按参数顺序发送每个张量的变化数及相应记录。主存中的完整副本随后由共卡发送端按原有分桶写入 GPU。vLLM 可在二级休眠后重新装载完整权重。
+- `verify_delta` 在初始化及每次更新后，额外等待完整 CPU 更新，把 FP32 主权重独立聚合后转成 BF16，与两个进程各自重建的完整策略逐位比较。只用于正确性校验。
+
+在两台机器启动相同依赖的 Ray 集群，各暴露一张空闲 GPU，节点上的模型、数据和源码路径一致。使用本页开头的环境变量，在头节点执行以下命令。把 `HEAD_IP` 和 `RAY_PORT` 设为头节点的实际地址和端口。
+
+```bash
+export RAY_ADDRESS="${HEAD_IP}:${RAY_PORT}"
+run=examples/grpo_trainer/run_early_release.sh
+args=(trainer.nnodes=2 trainer.n_gpus_per_node=1 data.shuffle=False data.dataloader_num_workers=2)
+STEPS=2 bash "$run" verify_delta "${args[@]}"
+for mode in tuned overlap delta; do
+    STEPS=32 bash "$run" "$mode" "${args[@]}"
+done
+```
+
+每个进程的 `policy_checked` 给出更新编号和核对的元素数。`policy_exchange` 中的 `bytes_sent` 包含每个张量 4 字节的计数和每个实际变化元素 6 字节的记录，另有一次长度交换。两端相加得到该步的双向数据量。
