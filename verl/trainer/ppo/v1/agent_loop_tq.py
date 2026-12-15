@@ -18,6 +18,7 @@
 import asyncio
 import logging
 import os
+from time import perf_counter
 from typing import Any
 
 import ray
@@ -162,6 +163,7 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
             logger.warning(f"Empty output for prompt {uid}_{session_id}")
             return
 
+        response_finished_at = perf_counter()
         await self._compute_score(outputs, kwargs=kwargs)
 
         final_output = outputs[-1]
@@ -212,6 +214,7 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
                     "status": "success",
                     "prompt_len": prompt_len,
                     "response_len": response_len,
+                    "response_finished_at": response_finished_at,
                     "seq_len": prompt_len + response_len,
                     # These tags are used for off-policy staleness control, if a trajectory
                     # spans too many global steps, we need to filter it out.
