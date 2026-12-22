@@ -1,0 +1,360 @@
+# Copyright 2026 Individual Contributor: kimchou825
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Persistent expert placement for single-node R3 training with EP=world and expert TP=1."""
+
+import copy
+
+import numpy as np
+import torch
+import torch.distributed as dist
+
+from .hcc_placement import ExpertPlacementOptimizer
+
+
+def solve(loads, size):
+    result = []
+    for layer, counts in enumerate(loads):
+        planner = ExpertPlacementOptimizer(len(counts), 1, layer, replica_expert=size)
+        planner.npus_per_node = size
+        planner.get_expert_load({i: n for i, n in enumerate(counts) if n})
+        result.append(planner.solve_with_coactivation_constraint())
+    return np.array(result, dtype=np.int64)
+
+
+def window_loads(counts, tp_size, steps):
+    """Mean assignments per update. TP ranks receive identical R3 targets."""
+    return (counts.to(torch.float64) / (tp_size * steps)).tolist()
+
+
+def transfers(before, targets, rank):
+    """List source and destination slots in the same peer-major order for all-to-all."""
+    size, width = before.shape
+    positions = np.argsort(before.ravel())[targets]
+    source = (positions[positions // width == rank] % width).tolist()
+    send = (positions // width == rank).sum(axis=1).tolist()
+    owners = positions[rank] // width
+    recv = np.bincount(owners, minlength=size).tolist()
+    order = np.argsort(owners, kind="stable").tolist()
+    return source, send, recv, order
+
+
+def destinations(layout, rank):
+    slots = [[] for _ in range(layout.shape[0] * (layout.shape[1] - 1))]
+    for idx, expert in enumerate(layout.flat):
+        slots[expert].append(idx)
+    return [next((s for s in group if s // layout.shape[1] == rank), group[rank % len(group)]) for group in slots]
+
+
+class Block:
+    def __init__(self, layer, pg, dispatcher, width, controller):
+        self.layer, self.native = layer, layer.experts
+        self.dispatcher, self.original = dispatcher, layer.token_dispatcher
+        dispatcher.block = self
+        self.owner = controller
+        self.group = controller.group
+        self.ext = layer.submodules.experts(width + 1, layer.config, pg_collection=pg, name=None)
+        self.params = []
+        self.extra = []
+        for kind in ("linear_fc1", "linear_fc2"):
+            old, new = getattr(self.native, kind), getattr(self.ext, kind)
+            params = [getattr(old, f"weight{i}") for i in range(width)]
+            for i, p in enumerate(params):
+                setattr(new, f"weight{i}", p)
+            extra = getattr(new, f"weight{width}")
+            extra.main_grad = torch.zeros_like(extra, dtype=params[0].main_grad.dtype)
+            self.params.append(params)
+            self.extra.append(extra)
+        self.current = controller.identity
+        self.pending = None
+        self.next = None
+
+    @torch.no_grad()
+    def migrate(self, target):
+        if np.array_equal(self.current, target):
+            return 0
+        old = self.current
+        source, send, recv, order = transfers(old, target, self.group.rank())
+        # Each model parameter is wholly owned by one EP rank (expert DP = 1).
+        for params in self.params:
+            banks = [params]
+            masters = [self.owner.masters[p] for p in params]
+            banks.append(masters)
+            state = self.owner.state
+            if state.get(masters[0]):
+                for key in ("exp_avg", "exp_avg_sq"):
+                    banks.append([state[p][key] for p in masters])
+            for bank in banks:
+                packed = torch.stack([bank[i] for i in source])
+                received = torch.empty_like(packed)
+                dist.all_to_all_single(received, packed, recv, send, group=self.group)
+                for x, i in zip(received.unbind(), order, strict=True):
+                    bank[i].copy_(x)
+        self.current = target
+        return int((np.argsort(old.ravel())[target] // old.shape[1] != np.arange(len(old))[:, None]).sum())
+
+    def configure(self, layout):
+        self.src, self.send, self.recv, _ = transfers(self.current, layout[:, -1:], self.group.rank())
+        self.dest = torch.tensor(destinations(layout, self.group.rank()), device=self.extra[0].device)
+
+    @torch.no_grad()
+    def refresh(self):
+        for params, extra in zip(self.params, self.extra, strict=True):
+            packed = torch.stack([params[i] for i in self.src]) if self.src else extra.new_empty((0, *extra.shape))
+            dist.all_to_all_single(extra.unsqueeze(0), packed, self.recv, self.send, group=self.group)
+        self.pending = self.owner.device_module.current_stream().record_event()
+
+    def begin_layer(self):
+        if self.pending is not None:
+            self.owner.device_module.current_stream().wait_event(self.pending)
+            self.pending = None
+            if self.next is not None and self.owner.overlap:
+                with self.owner.device_module.stream(self.owner.stream):
+                    self.next.refresh()
+
+    @torch.no_grad()
+    def merge(self):
+        for params, extra in zip(self.params, self.extra, strict=True):
+            grad = extra.main_grad
+            received = grad.new_empty((len(self.src), *grad.shape))
+            dist.all_to_all_single(received, grad.unsqueeze(0), self.send, self.recv, group=self.group)
+            for index, row in zip(self.src, received.unbind(), strict=True):
+                params[index].main_grad.add_(row)
+        self.owner.stats["merged"] += 1
+
+    def ready(self, grad):
+        # The fused FC1 backward has written both wgrads when its input gradient arrives.
+        self.remaining -= 1
+        if self.remaining == 0 and self.owner.overlap:
+            self.owner.stream.wait_stream(self.owner.device_module.current_stream())
+            with self.owner.device_module.stream(self.owner.stream):
+                self.merge()
+        return grad
+
+
+def dispatcher_type():
+    from megatron.core.transformer.moe.token_dispatcher import MoEAlltoAllTokenDispatcher
+
+    class ResidentDispatcher(MoEAlltoAllTokenDispatcher):
+        def preprocess(self, mask):
+            physical = mask.new_zeros((mask.size(0), self.config.num_moe_experts))
+            physical.index_copy_(1, self.block.dest, mask)
+            return super().preprocess(physical)
+
+        def dispatch_preprocess(self, hidden_states, routing_map, probs):
+            self.block.begin_layer()
+            # Accumulate top-k outputs and input gradients in logical expert order.
+            x, p = super().dispatch_preprocess(hidden_states, routing_map, probs)
+            counts = routing_map.sum(0)
+            physical = torch.repeat_interleave(self.block.dest, counts, output_size=x.size(0))
+            order = physical.argsort(stable=True)
+            self.undo = order.argsort()
+            return x.index_select(0, order), p.index_select(0, order)
+
+        def dispatch_postprocess(self, *args, **kwargs):
+            x, c, p = super().dispatch_postprocess(*args, **kwargs)
+            if self.block.owner.training and x.requires_grad:
+                x.register_hook(self.block.ready)
+            return x, c, p
+
+        def combine_postprocess(self, hidden_states):
+            return super().combine_postprocess(hidden_states.index_select(0, self.undo))
+
+    return ResidentDispatcher
+
+
+class ResidentExperts:
+    interval = 10
+
+    def __init__(self, model, optimizer, overlap):
+        from megatron.core.transformer.moe.moe_layer import MoELayer
+        from megatron.core.transformer.moe.moe_utils import get_default_pg_collection
+        from megatron.core.utils import get_model_config
+
+        from verl.utils.distributed.device import get_nccl_backend, get_torch_device
+
+        cfg = get_model_config(model)
+        pg = get_default_pg_collection()
+        self.ep = pg.ep
+        self.size = pg.ep.size()
+        self.tp = pg.tp.size()
+        self.overlap = overlap
+        layers = [m for m in model.modules() if isinstance(m, MoELayer)]
+        if (
+            self.size != dist.get_world_size()
+            or pg.expt_tp.size() != 1
+            or self.size < 2
+            or not cfg.moe_grouped_gemm
+            or not cfg.gradient_accumulation_fusion
+            or model.ddp_config.overlap_grad_reduce
+            or model.ddp_config.overlap_param_gather
+            or cfg.moe_token_dispatcher_type != "alltoall"
+            or cfg.moe_expert_capacity_factor is not None
+            or cfg.moe_shared_expert_overlap
+            or cfg.add_bias_linear
+            or cfg.fp8
+            or cfg.fp4
+            or len(layers) != cfg.num_layers
+            or cfg.moe_router_padding_for_quantization
+        ):
+            raise ValueError(
+                "HCC requires single-node dropless grouped experts, EP=world, ETP=1, fused wgrad and synchronous DDP"
+            )
+        self.device_module = get_torch_device()
+        self.group = dist.new_group(dist.get_process_group_ranks(pg.ep), backend=get_nccl_backend())
+        self.stream = self.device_module.Stream()
+        self.width = cfg.num_moe_experts // self.size
+        self.identity = np.arange(cfg.num_moe_experts).reshape(self.size, self.width)
+        physical = copy.copy(cfg)
+        physical.num_moe_experts += self.size
+        local = self.width + 1
+        slots = list(range(pg.ep.rank() * local, (pg.ep.rank() + 1) * local))
+        dispatcher = dispatcher_type()
+        self.blocks = [Block(layer, pg, dispatcher(local, slots, physical, pg), self.width, self) for layer in layers]
+        for first, second in zip(self.blocks, self.blocks[1:], strict=False):
+            first.next = second
+        self.masters = {}
+        for opt in optimizer.chained_optimizers:
+            if opt.optimizer is None:
+                continue
+            for model_group, master_group in zip(
+                opt.model_float16_groups, opt.shard_fp32_from_float16_groups, strict=True
+            ):
+                for param, master in zip(model_group, master_group, strict=True):
+                    self.masters[param] = master
+                    if param is self.blocks[0].params[0][0]:
+                        self.state = opt.optimizer.state
+        if any(self.masters[p].numel() != p.numel() for b in self.blocks for group in b.params for p in group):
+            raise ValueError("Expert master parameters must be local and unsharded")
+        self.history = torch.zeros(
+            (len(layers), cfg.num_moe_experts), dtype=torch.long, device=layers[0].experts.linear_fc1.weight0.device
+        )
+        self.reset()
+        finalize = cfg.finalize_model_grads_func
+
+        def finish(*args, **kwargs):
+            if self.training:
+                if self.overlap:
+                    self.device_module.current_stream().wait_stream(self.stream)
+                else:
+                    for b in reversed(self.blocks):
+                        b.merge()
+                if self.stats["merged"] != len(self.blocks) or any(b.remaining for b in self.blocks):
+                    raise RuntimeError("Incomplete expert gradient accumulation")
+                self.detach()
+            return finalize(*args, **kwargs)
+
+        cfg.finalize_model_grads_func = finish
+
+    def detach(self):
+        for b in self.blocks:
+            b.layer.experts = b.native
+            b.layer.token_dispatcher = b.original
+        self.training = False
+
+    def reset(self):
+        self.detach()
+        self.step = 0
+        self.window_steps = 0
+        self.history.zero_()
+        self.layout = None
+        for b in self.blocks:
+            b.current = self.identity
+
+    def logical_weights(self, tensors):
+        """Map the Qwen3 MoE bridge's global physical expert names back to logical IDs."""
+        mapping = self.layout[:, :, :-1].reshape(len(self.blocks), -1)
+        for name, tensor in tensors:
+            if ".mlp.experts." in name:
+                prefix, suffix = name.split(".mlp.experts.")
+                slot, projection = suffix.split(".", 1)
+                layer = int(prefix.rsplit(".", 1)[1])
+                name = f"{prefix}.mlp.experts.{mapping[layer, int(slot)]}.{projection}"
+            yield name, tensor
+
+    def canonicalize(self):
+        self.detach()
+        for b in self.blocks:
+            b.migrate(self.identity)
+        self.reset()
+
+    @torch.no_grad()
+    def schedule(self, data):
+        proposed = self.plan(data)
+        if proposed is not None:
+            self.place(proposed)
+
+    @torch.no_grad()
+    def plan(self, data):
+        """Decide before touching optimizer state, which may still be on the host."""
+        self.step += 1
+        self.window_steps += 1
+        lens = data["input_ids"].offsets().diff().tolist()
+        for route, n in zip(data["routed_experts"].unbind(), lens, strict=True):
+            ids = (
+                route[: n - 1]
+                .transpose(0, 1)
+                .reshape(len(self.blocks), -1)
+                .to(device=self.history.device, dtype=torch.long)
+            )
+            self.history.scatter_add_(1, ids, torch.ones_like(ids))
+        if self.step != 1 and self.step % self.interval:
+            return
+        dist.all_reduce(self.history, group=self.ep)
+        layout = torch.empty(
+            (len(self.blocks), self.size, self.width + 1), device=self.history.device, dtype=torch.long
+        )
+        if self.ep.rank() == 0:
+            loads = window_loads(self.history, self.tp, self.window_steps)
+            layout.copy_(torch.from_numpy(solve(loads, self.size)))
+        dist.broadcast(layout, group_src=0, group=self.ep)
+        self.history.zero_()
+        self.stats["scheduled"] = True
+        self.stats["window_steps"] = self.window_steps
+        self.window_steps = 0
+        proposed = layout.cpu().numpy()
+        if np.array_equal(self.layout, proposed):
+            return
+        if not np.all(np.sort(proposed[:, :, :-1].reshape(len(self.blocks), -1)) == self.identity.ravel()):
+            raise ValueError("Invalid HCC master permutation")
+        return proposed
+
+    @torch.no_grad()
+    def place(self, proposed):
+        self.layout = proposed
+        for b, row in zip(self.blocks, self.layout, strict=True):
+            self.stats["moved"] += b.migrate(row[:, :-1])
+            b.configure(row)
+
+    def __call__(self, data, forward_only):
+        self.stats = dict(scheduled=False, moved=0, merged=0)
+        if not forward_only:
+            self.schedule(data)
+        if self.layout is None:
+            return
+        self.training = not forward_only
+        for b in self.blocks:
+            b.layer.experts = b.ext
+            b.layer.token_dispatcher = b.dispatcher
+            b.remaining = self.micro_count if self.training else 0
+            for p in b.extra:
+                p.grad = None
+                p.main_grad.zero_()
+        if self.overlap:
+            self.stream.wait_stream(self.device_module.current_stream())
+            with self.device_module.stream(self.stream):
+                self.blocks[0].refresh()
+        else:
+            for b in self.blocks:
+                b.refresh()

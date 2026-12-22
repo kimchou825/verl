@@ -325,6 +325,14 @@ class vLLMColocateWorkerExtension:
             for model in self._iter_all_models():
                 restore_moe_expert_maps(model)
 
+        eplb = getattr(self.model_runner, "eplb_state", None)
+        if eplb is not None:
+            from verl.workers.rollout.vllm.utils.expert_reload import expand_fused_experts, restore_placement
+
+            if eplb.is_async or len(eplb.model_states) != 1 or peft_config is not None:
+                raise ValueError("EPLB full reload requires use_async=false and one base model")
+            eplb_model = next(iter(eplb.model_states.values())).model
+
         reload_context = nullcontext()
         if peft_config and base_sync_done:
             # Remove the old LoRA before the new one arrives (applied after is_last below).
@@ -392,6 +400,8 @@ class vLLMColocateWorkerExtension:
                 and any(is_engram_table_param(name) for name, _ in weights)
             ):
                 received_engram_from_ipc = True
+            if eplb is not None:
+                weights = list(expand_fused_experts(weights, eplb_model))
             self._update_weights(
                 weights,
                 peft_config=peft_config,
@@ -433,6 +443,8 @@ class vLLMColocateWorkerExtension:
 
                 for model, model_config in self._iter_all_models_with_config():
                     finish_reload(model, model_config, self.device)
+                if eplb is not None:
+                    restore_placement(eplb)
                 if is_quantized_model(self.model_runner.vllm_config):
                     for model in self._iter_all_models():
                         reset_uncalibrated_kv_cache_scales(model)

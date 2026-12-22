@@ -577,6 +577,8 @@ class MegatronEngine(BaseEngine):
         _check_dcp_unsupported_features(self.engine_config, self.model_config, tf_config=self.tf_config)
 
         self.module = self._build_megatron_module()
+        self.prepare_replicas = None
+        self.resident_experts = None
 
         if self._real_nvfp4_enabled:
             from verl.workers.engine.megatron.utils.real_nvfp4.megatron import (
@@ -620,6 +622,23 @@ class MegatronEngine(BaseEngine):
             return
 
         self.optimizer = self._build_optimizer()
+        placement = self.engine_config.expert_replica_placement
+        if placement and not self.is_value_model:
+            from verl.workers.engine.megatron.utils.expert_replicas import install
+
+            if placement in ("r3", "hcc", "hcc_overlap") and self.engine_config.router_replay.mode != "R3":
+                raise ValueError("Dynamic expert placement requires R3 router replay")
+            if len(self.module) != 1 or self.peft_cls is not None or self.model_config.mtp.enable:
+                raise ValueError("Expert replicas require a single full-model chunk without MTP")
+            if placement in ("hcc", "hcc_overlap"):
+                from .utils.resident_experts import ResidentExperts
+
+                if self.is_optimizer_offload_enabled:
+                    raise ValueError("Resident HCC requires optimizer_offload=False")
+                self.resident_experts = ResidentExperts(self.module[0], self.optimizer, placement == "hcc_overlap")
+                self.prepare_replicas = self.resident_experts
+            else:
+                self.prepare_replicas = install(self.module[0], placement)
         self.lr_scheduler = self._build_lr_scheduler()
 
         full_reshardable = self.engine_config.dist_ckpt_optim_fully_reshardable
@@ -812,6 +831,8 @@ class MegatronEngine(BaseEngine):
         origin_module_device = get_megatron_module_device(self.module)
         if self._is_offload_param or origin_module_device == "cpu":
             load_megatron_model_to_gpu(self.module, load_grad=True)
+        if self.resident_experts is not None:
+            self.resident_experts.canonicalize()
         self.checkpoint_mananager.save_checkpoint(
             local_path=local_path, hdfs_path=hdfs_path, global_step=global_step, max_ckpt_to_keep=max_ckpt_to_keep
         )
@@ -842,6 +863,8 @@ class MegatronEngine(BaseEngine):
             # device type 'cpu' to a tensor with device type 'cuda'"). Bring the
             # optimizer back to the GPU first; it is offloaded again below.
             load_megatron_optimizer(self.optimizer)
+        if self.resident_experts is not None:
+            self.resident_experts.reset()
         self.checkpoint_mananager.load_checkpoint(
             local_path=local_path, hdfs_path=hdfs_path, del_local_after_load=del_local_after_load
         )
@@ -993,6 +1016,10 @@ class MegatronEngine(BaseEngine):
 
         # TODO: we may use the new schedule instead
         # for flash-attn: (seq_len, batch_size, hidden_size) = (mbs*seq_len, 1, hidden_size)
+        if self.resident_experts is not None:
+            self.resident_experts.micro_count = n_micro_batch
+        if self.prepare_replicas is not None:
+            self.prepare_replicas(data, forward_only)
         losses_reduced = forward_backward_func(
             forward_step_func=forward_step,
             data_iterator=batch_generator,
@@ -1002,6 +1029,9 @@ class MegatronEngine(BaseEngine):
             micro_batch_size=1,  # the communication shape is obtained via p2p comm
             forward_only=forward_only,
         )
+
+        if self.resident_experts is not None and forward_only:
+            self.resident_experts.detach()
 
         if self.model_config.mtp.enable and mpu.is_pipeline_last_stage(ignore_virtual=True):
             # All CP ranks must participate in the all_reduce inside get_megatron_mtp_loss,
@@ -1111,6 +1141,8 @@ class MegatronEngine(BaseEngine):
             # QAT-trained master weights quantize to the same values the fake quant used in training.
             per_tensor_param = self._rollout_weight_quantizer(per_tensor_param)
 
+        if self.resident_experts is not None and self.resident_experts.layout is not None:
+            per_tensor_param = self.resident_experts.logical_weights(per_tensor_param)
         return per_tensor_param, peft_config
 
     def set_rollout_weight_quantizer(self, quantizer) -> None:
@@ -1404,6 +1436,8 @@ class MegatronEngineWithLMHead(MegatronEngine):
                 replay_mask=replay_mask,
                 local_cp_size=local_cp_size,
                 pad_to_length_bucket=pad_to_length_bucket,
+                bshd=not self.engine_config.use_remove_padding and self.engine_config.router_replay.mode == "R3",
+                forced_max_seqlen=tu.get_non_tensor_data(data=batch, key="forced_max_seqlen", default=None),
                 model=unwrapped_model,
             )
 

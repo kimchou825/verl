@@ -40,6 +40,7 @@ from verl.workers.engine.megatron.models.util import (
     get_thd_quant_align_size,
     postprocess_packed_seqs,
     postprocess_thd_engine,
+    preprocess_bshd_engine,
     preprocess_packed_seqs,
     preprocess_thd_engine,
 )
@@ -445,6 +446,8 @@ def set_router_replay_data(
     local_cp_size=None,
     model=None,
     pad_to_length_bucket=None,
+    bshd=False,
+    forced_max_seqlen=None,
 ):
     """
     Scatter the packed router top-k indices back to sequence-parallel ranks and update each local
@@ -485,7 +488,18 @@ def set_router_replay_data(
         )
 
         replay_mask_rmpad = None
-        if layers_topk_idx.is_nested:
+        if layers_topk_idx.is_nested and bshd:
+            # Megatron flattens [sequence, batch, hidden] after sequence-parallel scatter.
+            def flatten_bshd(rows):
+                padded, _, _ = preprocess_bshd_engine(
+                    rows, forced_max_seqlen=forced_max_seqlen, use_fp8_padding=bool(tf_config.fp8)
+                )
+                return padded.transpose(0, 1).flatten(0, 1).unsqueeze(0)
+
+            layers_topk_idx_rmpad = flatten_bshd(layers_topk_idx)
+            if replay_mask is not None:
+                replay_mask_rmpad = flatten_bshd(replay_mask)
+        elif layers_topk_idx.is_nested:
             layers_topk_idx_rmpad, _, _ = preprocess_thd_engine(
                 layers_topk_idx,
                 pre_process=True,

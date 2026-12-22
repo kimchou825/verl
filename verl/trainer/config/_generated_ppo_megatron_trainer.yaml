@@ -48,6 +48,7 @@ actor_rollout_ref:
       optimizer_offload: false
       tensor_model_parallel_size: 1
       expert_model_parallel_size: 1
+      expert_replica_placement: null
       expert_tensor_parallel_size: null
       pipeline_model_parallel_size: 1
       virtual_pipeline_model_parallel_size: null
@@ -249,6 +250,7 @@ actor_rollout_ref:
       optimizer_offload: false
       tensor_model_parallel_size: ${oc.select:actor_rollout_ref.actor.megatron.tensor_model_parallel_size,1}
       expert_model_parallel_size: ${oc.select:actor_rollout_ref.actor.megatron.expert_model_parallel_size,1}
+      expert_replica_placement: null
       expert_tensor_parallel_size: ${oc.select:actor_rollout_ref.actor.megatron.expert_tensor_parallel_size,null}
       pipeline_model_parallel_size: ${oc.select:actor_rollout_ref.actor.megatron.pipeline_model_parallel_size,1}
       virtual_pipeline_model_parallel_size: ${oc.select:actor_rollout_ref.actor.megatron.virtual_pipeline_model_parallel_size,null}
@@ -596,6 +598,7 @@ critic:
     optimizer_offload: false
     tensor_model_parallel_size: 1
     expert_model_parallel_size: 1
+    expert_replica_placement: null
     expert_tensor_parallel_size: null
     pipeline_model_parallel_size: 1
     virtual_pipeline_model_parallel_size: null

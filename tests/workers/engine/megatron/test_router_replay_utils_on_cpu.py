@@ -493,3 +493,31 @@ def test_set_router_replay_data_rejects_incomplete_model_routes(monkeypatch):
             tf_config,
             model=object(),
         )
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_padded_r3_uneven_microbatch(monkeypatch, rank):
+    from verl.workers.engine.megatron.models import util
+
+    router = _FakeRouter()
+    monkeypatch.setattr(rr_utils, "device_name", "cpu")
+    monkeypatch.setattr(util.mpu, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(util.mpu, "get_context_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(util.mpu, "get_context_parallel_rank", lambda: 0)
+    monkeypatch.setattr(rr_utils, "iter_model_routers", lambda model: iter([(1, router)]))
+    monkeypatch.setattr(rr_utils, "scatter_to_sequence_parallel_region", lambda tensor: tensor.chunk(2)[rank])
+    rows = [torch.arange(10).reshape(5, 1, 2), torch.arange(4).reshape(2, 1, 2) + 20]
+    masks = [torch.arange(len(row)) < len(row) - 1 for row in rows]
+    rr_utils.set_router_replay_data(
+        torch.nested.as_nested_tensor(rows, layout=torch.jagged),
+        None,
+        _config(num_layers=1),
+        model=object(),
+        bshd=True,
+        replay_mask=torch.nested.as_nested_tensor(masks, layout=torch.jagged),
+    )
+    assert router.target_topk_idx.shape == (6, 2)
+    expected = [[0, 20, 2, 22, 4, 0], [6, 0, 8, 0, 0, 0]]
+    mask = [[True, True, True, False, True, False], [True, False, False, False, False, False]]
+    assert router.target_topk_idx[:, 0].tolist() == expected[rank]
+    assert router.target_replay_mask.tolist() == mask[rank]
