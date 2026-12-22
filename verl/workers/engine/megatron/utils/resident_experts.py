@@ -136,7 +136,12 @@ class Block:
     def ready(self, grad):
         # The fused FC1 backward has written both wgrads when its input gradient arrives.
         self.remaining -= 1
-        if self.remaining == 0 and self.owner.overlap:
+        if self.owner.share_grad:
+            # Synchronous: both fused weight gradients are ready on this stream.
+            self.merge()
+            for param in self.extra:
+                param.main_grad.zero_()
+        elif self.remaining == 0 and self.owner.overlap:
             self.owner.stream.wait_stream(self.owner.device_module.current_stream())
             with self.owner.device_module.stream(self.owner.stream):
                 self.merge()
@@ -189,6 +194,7 @@ class ResidentExperts:
         self.ep = pg.ep
         self.size = pg.ep.size()
         self.tp = pg.tp.size()
+        self.share_grad = False
         self.overlap = overlap
         layers = [m for m in model.modules() if isinstance(m, MoELayer)]
         if (
@@ -247,15 +253,28 @@ class ResidentExperts:
             if self.training:
                 if self.overlap:
                     self.device_module.current_stream().wait_stream(self.stream)
-                else:
+                elif not self.share_grad:
                     for b in reversed(self.blocks):
                         b.merge()
-                if self.stats["merged"] != len(self.blocks) or any(b.remaining for b in self.blocks):
+                expected = len(self.blocks) * (self.micro_count if self.share_grad else 1)
+                if self.stats["merged"] != expected or any(b.remaining for b in self.blocks):
                     raise RuntimeError("Incomplete expert gradient accumulation")
                 self.detach()
             return finalize(*args, **kwargs)
 
         cfg.finalize_model_grads_func = finish
+
+    def share_replica_gradients(self):
+        """Reuse FC1/FC2 replica gradients across layers, merging after each microbatch."""
+        if self.overlap or self.training:
+            raise ValueError("Sharing replica gradients requires synchronous, idle expert layers")
+        first = self.blocks[0].extra
+        for block in self.blocks[1:]:
+            for param, shared in zip(block.extra, first, strict=True):
+                if param.shape != shared.shape:
+                    raise ValueError("Replica gradient sharing requires identical expert shapes")
+                param.main_grad = shared.main_grad
+        self.share_grad = True
 
     def detach(self):
         for b in self.blocks:

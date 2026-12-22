@@ -13,7 +13,8 @@ tensor_model_parallel_size: 1
 # expert model parallel size
 expert_model_parallel_size: 1
 
-# R3 actor placement: hcc or hcc_overlap for persistent experts, r3 or a JSON path for temporary replicas.
+# R3 actor placement. hcc shares replica gradients across layers, hcc_overlap keeps
+# per-layer gradients for async transfers. Use r3 or a JSON path for temporary replicas.
 expert_replica_placement: null
 
 # expert tensor parallel size (null to be same as TP)

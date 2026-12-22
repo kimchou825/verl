@@ -15,6 +15,36 @@ Router Replay is an advanced routing replay functionality within the Verl framew
 - **Distributed Training Support**: Compatible with multi-GPU and multi-node training environments
 - **Flexible Configuration**: Easy to configure via YAML files or command-line parameters
 
+## Qwen3 training with resident expert replicas
+
+The single-node Megatron example uses eight GPUs, expert parallelism of eight,
+and one replica per layer on each rank. Set `MODEL_PATH`, `TRAIN_DATA_PATH`
+and `TEST_DATA_PATH` to the model and GSM8K parquet files. Run from the
+repository root.
+
+```bash
+PLACEMENT=hcc bash examples/router_replay/run_qwen3_replicas_megatron.sh actor
+PLACEMENT=hcc_overlap bash examples/router_replay/run_qwen3_replicas_megatron.sh actor
+```
+
+Both modes use the logical top-k IDs captured during rollout. Placement uses
+the mean assignment counts for prompt and response tokens since the previous
+decision, skipping the final row of each sequence. On update 1 and every
+10th update, the actor computes a layout and moves primary experts together
+with their FP32 weights and Adam moments when the layout changes.
+
+* `hcc` shares the replica gradient buffers for both projections across layers.
+  Each backward pass returns the replica gradients to their owners and clears
+  the buffers before the next layer uses them. With gradient accumulation this
+  requires one exchange per layer per microbatch.
+* `hcc_overlap` prefetches the next layer's replica weights on a separate
+  stream. It retains per-layer gradients and returns each layer's accumulated
+  gradients after its last microbatch.
+
+The actor waits for gradient transfers before clipping and the optimizer step.
+Both modes keep the optimizer on the GPU. The example reserves a smaller
+fraction of GPU memory for vLLM so its KV cache can wake up after training.
+
 ## Configuration
 
 ### RouterReplayConfig Parameters

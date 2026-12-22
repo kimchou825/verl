@@ -29,6 +29,47 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "verl/workers/engin
 from utils.resident_experts import Block, ResidentExperts, destinations, transfers, window_loads  # noqa: E402
 
 
+def check_shared_gradients(rank):
+    """Two layers reuse both projection buffers across two backward passes."""
+    owner = ResidentExperts.__new__(ResidentExperts)
+    owner.overlap = owner.training = False
+    owner.stats = {"merged": 0}
+    owner.blocks = []
+    for _ in range(2):
+        block = Block.__new__(Block)
+        block.owner = owner
+        block.group = dist.group.WORLD
+        block.src = [0]
+        block.send = block.recv = [rank, 1 - rank]
+        block.remaining = 2
+        block.extra = [torch.empty(shape, dtype=torch.bfloat16) for shape in ((6, 4), (4, 3))]
+        block.params = [[torch.empty_like(p)] for p in block.extra]
+        for extra, (primary,) in zip(block.extra, block.params, strict=True):
+            extra.main_grad = torch.zeros_like(extra, dtype=torch.float32)
+            primary.main_grad = torch.zeros_like(extra.main_grad)
+        owner.blocks.append(block)
+
+    owner.share_replica_gradients()
+    for first, second in zip(owner.blocks[0].extra, owner.blocks[1].extra, strict=True):
+        assert first.main_grad is second.main_grad
+    for micro in range(2):
+        for layer, block in reversed(list(enumerate(owner.blocks))):
+            for projection, (extra, (primary,)) in enumerate(zip(block.extra, block.params, strict=True)):
+                primary.main_grad.add_(10 + rank)
+                extra.main_grad.add_(100 * layer + 10 * micro + 2 * projection + rank)
+            dx = torch.ones(1)
+            assert block.ready(dx) is dx
+            for projection, (extra, (primary,)) in enumerate(zip(block.extra, block.params, strict=True)):
+                assert not torch.count_nonzero(extra.main_grad)
+                # Each local primary receives the replica contribution from its peer.
+                expected = sum(10 + rank + 100 * layer + 10 * m + 2 * projection + (1 - rank) for m in range(micro + 1))
+                torch.testing.assert_close(
+                    primary.main_grad, torch.full_like(primary.main_grad, expected), rtol=0, atol=0
+                )
+    assert owner.stats["merged"] == 4
+    assert all(block.remaining == 0 for block in owner.blocks)
+
+
 def run_rank(rank, rendezvous):
     dist.init_process_group("gloo", init_method="file://" + rendezvous, rank=rank, world_size=2)
     logical = np.arange(4).reshape(2, 2)
@@ -75,6 +116,7 @@ def run_rank(rank, rendezvous):
     b.migrate(logical)
     for e, w in zip(logical[rank], main, strict=True):
         torch.testing.assert_close(w, ref[e], rtol=0, atol=0)
+    check_shared_gradients(rank)
     dist.destroy_process_group()
 
 
@@ -105,4 +147,4 @@ if __name__ == "__main__":
     test_window_loads()
     test_export()
     test_migration()
-    print("Two ranks, 11 AdamW updates, migration and export passed.")
+    print("Two ranks, 11 AdamW updates, migration, export and shared gradients passed.")
