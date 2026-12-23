@@ -636,8 +636,7 @@ class MegatronEngine(BaseEngine):
                 if self.is_optimizer_offload_enabled:
                     raise ValueError("Resident HCC requires optimizer_offload=False")
                 self.resident_experts = ResidentExperts(self.module[0], self.optimizer, placement == "hcc_overlap")
-                if placement == "hcc":
-                    self.resident_experts.share_replica_gradients()
+                self.resident_experts.share_replica_gradients()
                 self.prepare_replicas = self.resident_experts
             else:
                 self.prepare_replicas = install(self.module[0], placement)

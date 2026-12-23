@@ -61,25 +61,27 @@ class ExpertPlacementOptimizer:
 
         replica_counts = self.replica_counts  # 初始每个专家有1个副本（自己）
 
+        eligible = list(current_expert_load)
         for _ in range(self.replica_expert):
-            max_expert = max(current_expert_load.items(), key=lambda x: x[1])[0]
+            max_expert = max(eligible, key=current_expert_load.get)
 
             replica_counts[max_expert] += 1
 
             total_replicas = replica_counts[max_expert]
-            new_load = current_expert_load[max_expert] // total_replicas
-
-            current_expert_load[max_expert] = new_load
+            # Split the original load once, including the primary in the divisor.
+            current_expert_load[max_expert] = self.expert_load[max_expert] // total_replicas
+            if total_replicas == self.npus_per_node:
+                eligible.remove(max_expert)
 
         self.expert_load = current_expert_load
 
         self.replica_counts = replica_counts  # 存储每个专家的副本数量
 
-    def solve_with_coactivation_constraint(self):
+    def solve_with_coactivation_constraint(self, previous=None):
         self.add_replica_experts()
 
         expert_load, group_num = self.get_expert_load_and_group_capacity()
-        groups = self.greedy_grouping_with_replicas(expert_load, group_num, self.replica_counts)
+        groups = self.greedy_grouping_with_replicas(expert_load, group_num, self.replica_counts, previous)
 
         return groups
 
@@ -94,7 +96,7 @@ class ExpertPlacementOptimizer:
         group_num = self.num_nodes * self.npus_per_node  # 每个group最多8个专家
         return expert_load, group_num
 
-    def greedy_grouping_with_replicas(self, expert_load, group_num, replica_counts):
+    def greedy_grouping_with_replicas(self, expert_load, group_num, replica_counts, previous=None):
         """
         严格实现：
           - 每个 group 的副本专家数量一致（强约束）
@@ -224,6 +226,19 @@ class ExpertPlacementOptimizer:
                         raise RuntimeError(f"无法为专家 {eid} 放置原始实例（无 original 槽可用）。")
 
         single_experts = [eid for eid, c in replica_counts.items() if int(c) == 1]
+        if previous is not None:
+            # The new replicated experts already occupy their slots. Keep the
+            # other primaries on their owners, then balance displaced experts.
+            kept = set()
+            for gid, row in enumerate(previous):
+                room = orig_per_group - group_original_count(gid)
+                local = [eid for eid in row if replica_counts[eid] == 1]
+                if len(local) > room:
+                    local.sort(key=expert_load.get)
+                retained = local[:room]
+                groups[gid]["original"].extend(retained)
+                kept.update(retained)
+            single_experts = [eid for eid in single_experts if eid not in kept]
         orig_slots = []
         for gid in range(group_num):
             rem = orig_per_group - group_original_count(gid)
@@ -282,6 +297,13 @@ class ExpertPlacementOptimizer:
                     groups[max_gid]["original"].append(e2)
                     groups[min_gid]["original"].append(e1)
                     improved = True
+        if previous is not None:
+            # Unmoved parameters keep their physical slots and optimizer views.
+            for row, group in zip(previous, groups, strict=True):
+                prior = set(row)
+                current = set(group["original"])
+                incoming = iter(e for e in group["original"] if e not in prior)
+                group["original"] = [e if e in current else next(incoming) for e in row]
         final_groups = [group["original"] + group["replica"] for group in groups]
 
         return final_groups

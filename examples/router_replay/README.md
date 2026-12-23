@@ -30,16 +30,19 @@ PLACEMENT=hcc_overlap bash examples/router_replay/run_qwen3_replicas_megatron.sh
 Both modes use the logical top-k IDs captured during rollout. Placement uses
 the mean assignment counts for prompt and response tokens since the previous
 decision, skipping the final row of each sequence. On update 1 and every
-10th update, the actor computes a layout and moves primary experts together
-with their FP32 weights and Adam moments when the layout changes.
+10th update, the actor computes a layout. It keeps existing primary slots where
+possible and transfers changed slots together with their FP32 weights and Adam
+moments. Replica placement uses the original load divided by the current number
+of instances, including the primary.
 
 * `hcc` shares the replica gradient buffers for both projections across layers.
   Each backward pass returns the replica gradients to their owners and clears
   the buffers before the next layer uses them. With gradient accumulation this
   requires one exchange per layer per microbatch.
 * `hcc_overlap` prefetches the next layer's replica weights on a separate
-  stream. It retains per-layer gradients and returns each layer's accumulated
-  gradients after its last microbatch.
+  stream. It alternates two gradient buffers per projection so each layer can
+  return and clear its replica gradients while the preceding layer computes
+  its backward pass. The next microbatch starts after the last merge.
 
 The actor waits for gradient transfers before clipping and the optimizer step.
 Both modes keep the optimizer on the GPU. The example reserves a smaller

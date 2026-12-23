@@ -26,16 +26,28 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "verl/workers/engine/megatron"))
-from utils.resident_experts import Block, ResidentExperts, destinations, transfers, window_loads  # noqa: E402
+from utils.hcc_placement import ExpertPlacementOptimizer  # noqa: E402
+from utils.resident_experts import (  # noqa: E402
+    Block,
+    ResidentExperts,
+    destinations,
+    migration_plan,
+    solve,
+    transfers,
+    window_loads,
+)
 
 
-def check_shared_gradients(rank):
-    """Two layers reuse both projection buffers across two backward passes."""
+def check_shared_gradients(rank, overlap):
+    """Four layers reuse both projection buffers across two backward passes."""
     owner = ResidentExperts.__new__(ResidentExperts)
-    owner.overlap = owner.training = False
+    owner.training = False
+    owner.overlap = overlap
+    owner.device_module = torch.cpu
+    owner.stream = torch.cpu.Stream()
     owner.stats = {"merged": 0}
     owner.blocks = []
-    for _ in range(2):
+    for _ in range(4):
         block = Block.__new__(Block)
         block.owner = owner
         block.group = dist.group.WORLD
@@ -50,8 +62,10 @@ def check_shared_gradients(rank):
         owner.blocks.append(block)
 
     owner.share_replica_gradients()
-    for first, second in zip(owner.blocks[0].extra, owner.blocks[1].extra, strict=True):
-        assert first.main_grad is second.main_grad
+    for projection in range(2):
+        buffers = [block.extra[projection].main_grad for block in owner.blocks]
+        assert buffers[0] is buffers[2] and buffers[1] is buffers[3]
+        assert (buffers[0] is not buffers[1]) == overlap
     for micro in range(2):
         for layer, block in reversed(list(enumerate(owner.blocks))):
             for projection, (extra, (primary,)) in enumerate(zip(block.extra, block.params, strict=True)):
@@ -66,7 +80,7 @@ def check_shared_gradients(rank):
                 torch.testing.assert_close(
                     primary.main_grad, torch.full_like(primary.main_grad, expected), rtol=0, atol=0
                 )
-    assert owner.stats["merged"] == 4
+    assert owner.stats["merged"] == 8
     assert all(block.remaining == 0 for block in owner.blocks)
 
 
@@ -116,13 +130,55 @@ def run_rank(rank, rendezvous):
     b.migrate(logical)
     for e, w in zip(logical[rank], main, strict=True):
         torch.testing.assert_close(w, ref[e], rtol=0, atol=0)
-    check_shared_gradients(rank)
+    check_shared_gradients(rank, False)
+    check_shared_gradients(rank, True)
     dist.destroy_process_group()
 
 
 def test_migration():
     with tempfile.TemporaryDirectory() as folder:
         mp.spawn(run_rank, args=(folder + "/rdzv",), nprocs=2)
+
+
+def test_repeated_replica_load():
+    planner = ExpertPlacementOptimizer(8, 1, 0, replica_expert=2)
+    planner.get_expert_load({0: 60000, 1: 12000})
+    planner.add_replica_experts()
+    assert planner.replica_counts[0] == 3
+    assert planner.expert_load[0] == 20000
+
+
+def test_one_instance_per_rank():
+    # One expert receives every token. The other seven routes span 127 experts.
+    planner = ExpertPlacementOptimizer(128, 1, 0, replica_expert=8)
+    planner.get_expert_load({0: 127, **dict.fromkeys(range(1, 128), 7)})
+    layout = planner.solve_with_coactivation_constraint()
+    assert planner.replica_counts[0] == 8
+    assert all(len(row) == len(set(row)) == 17 and 0 in row for row in layout)
+
+
+def test_stable_placement():
+    loads = [[120, 105, 86, 72, 54, 30, 22, 20, 19, 11, 8, 5, 4, 3, 2, 1]]
+    first = solve(loads, 4)
+    second = solve([loads[0][3:] + loads[0][:3]], 4, first)
+    before, after = first[0, :, :-1], second[0, :, :-1]
+    assert sorted(after.ravel()) == list(range(16))
+    assert all(len(set(row)) == len(row) for row in second[0])
+    for rank in range(4):
+        for slot, expert in enumerate(before[rank]):
+            if expert in after[rank]:
+                assert after[rank, slot] == expert
+
+
+def test_sparse_transfer():
+    before = np.arange(12).reshape(3, 4)
+    target = before.copy()
+    target[0, 2], target[1, 1] = before[1, 1], before[0, 2]
+    for rank, slot, peer in [(0, 2, 1), (1, 1, 0), (2, None, None)]:
+        src, send, recv, order, moved = migration_plan(before, target, rank)
+        assert moved == 2
+        assert src == order == ([] if slot is None else [slot])
+        assert send == recv == [int(i == peer) for i in range(3)]
 
 
 def test_window_loads():
@@ -144,6 +200,10 @@ def test_export():
 
 
 if __name__ == "__main__":
+    test_repeated_replica_load()
+    test_one_instance_per_rank()
+    test_sparse_transfer()
+    test_stable_placement()
     test_window_loads()
     test_export()
     test_migration()

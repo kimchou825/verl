@@ -23,13 +23,14 @@ import torch.distributed as dist
 from .hcc_placement import ExpertPlacementOptimizer
 
 
-def solve(loads, size):
+def solve(loads, size, previous=None):
     result = []
     for layer, counts in enumerate(loads):
         planner = ExpertPlacementOptimizer(len(counts), 1, layer, replica_expert=size)
         planner.npus_per_node = size
         planner.get_expert_load({i: n for i, n in enumerate(counts) if n})
-        result.append(planner.solve_with_coactivation_constraint())
+        old = None if previous is None else previous[layer, :, :-1].tolist()
+        result.append(planner.solve_with_coactivation_constraint(old))
     return np.array(result, dtype=np.int64)
 
 
@@ -48,6 +49,22 @@ def transfers(before, targets, rank):
     recv = np.bincount(owners, minlength=size).tolist()
     order = np.argsort(owners, kind="stable").tolist()
     return source, send, recv, order
+
+
+def migration_plan(before, target, rank):
+    """Pack only changed primary slots in peer order, including local permutations."""
+    size, width = before.shape
+    positions = np.argsort(before.ravel())[target]
+    changed = before != target
+    outgoing = changed & (positions // width == rank)
+    source = (positions[outgoing] % width).tolist()
+    send = outgoing.sum(1).tolist()
+    slots = np.flatnonzero(changed[rank])
+    owners = positions[rank, slots] // width
+    recv = np.bincount(owners, minlength=size).tolist()
+    order = slots[np.argsort(owners, kind="stable")].tolist()
+    moved = int((positions // width != np.arange(size)[:, None]).sum())
+    return source, send, recv, order, moved
 
 
 def destinations(layout, rank):
@@ -85,7 +102,7 @@ class Block:
         if np.array_equal(self.current, target):
             return 0
         old = self.current
-        source, send, recv, order = transfers(old, target, self.group.rank())
+        source, send, recv, order, moved = migration_plan(old, target, self.group.rank())
         # Each model parameter is wholly owned by one EP rank (expert DP = 1).
         for params in self.params:
             banks = [params]
@@ -96,13 +113,13 @@ class Block:
                 for key in ("exp_avg", "exp_avg_sq"):
                     banks.append([state[p][key] for p in masters])
             for bank in banks:
-                packed = torch.stack([bank[i] for i in source])
+                packed = torch.stack([bank[i] for i in source]) if source else bank[0].new_empty((0, *bank[0].shape))
                 received = torch.empty_like(packed)
                 dist.all_to_all_single(received, packed, recv, send, group=self.group)
                 for x, i in zip(received.unbind(), order, strict=True):
                     bank[i].copy_(x)
         self.current = target
-        return int((np.argsort(old.ravel())[target] // old.shape[1] != np.arange(len(old))[:, None]).sum())
+        return moved
 
     def configure(self, layout):
         self.src, self.send, self.recv, _ = transfers(self.current, layout[:, -1:], self.group.rank())
@@ -136,15 +153,24 @@ class Block:
     def ready(self, grad):
         # The fused FC1 backward has written both wgrads when its input gradient arrives.
         self.remaining -= 1
-        if self.owner.share_grad:
-            # Synchronous: both fused weight gradients are ready on this stream.
+        if self.owner.overlap and (self.owner.share_grad or self.remaining == 0):
+            compute = self.owner.device_module.current_stream()
+            if self.owner.share_grad:
+                # The preceding merge can run through this layer's backward.
+                # Its buffer must be clear before the following layer writes it.
+                compute.wait_stream(self.owner.stream)
+            self.owner.stream.wait_stream(compute)
+            with self.owner.device_module.stream(self.owner.stream):
+                self.merge()
+                if self.owner.share_grad:
+                    for param in self.extra:
+                        param.main_grad.zero_()
+            if self.owner.share_grad and self is self.owner.blocks[0]:
+                compute.wait_stream(self.owner.stream)
+        elif self.owner.share_grad:
             self.merge()
             for param in self.extra:
                 param.main_grad.zero_()
-        elif self.remaining == 0 and self.owner.overlap:
-            self.owner.stream.wait_stream(self.owner.device_module.current_stream())
-            with self.owner.device_module.stream(self.owner.stream):
-                self.merge()
         return grad
 
 
@@ -266,11 +292,11 @@ class ResidentExperts:
 
     def share_replica_gradients(self):
         """Reuse FC1/FC2 replica gradients across layers, merging after each microbatch."""
-        if self.overlap or self.training:
-            raise ValueError("Sharing replica gradients requires synchronous, idle expert layers")
-        first = self.blocks[0].extra
-        for block in self.blocks[1:]:
-            for param, shared in zip(block.extra, first, strict=True):
+        if self.training:
+            raise ValueError("Sharing replica gradients requires idle expert layers")
+        banks = 2 if self.overlap else 1
+        for index, block in enumerate(self.blocks[banks:], start=banks):
+            for param, shared in zip(block.extra, self.blocks[index % banks].extra, strict=True):
                 if param.shape != shared.shape:
                     raise ValueError("Replica gradient sharing requires identical expert shapes")
                 param.main_grad = shared.main_grad
@@ -336,7 +362,7 @@ class ResidentExperts:
         )
         if self.ep.rank() == 0:
             loads = window_loads(self.history, self.tp, self.window_steps)
-            layout.copy_(torch.from_numpy(solve(loads, self.size)))
+            layout.copy_(torch.from_numpy(solve(loads, self.size, self.layout)))
         dist.broadcast(layout, group_src=0, group=self.ep)
         self.history.zero_()
         self.stats["scheduled"] = True
