@@ -99,13 +99,22 @@ def check_packed_gradients(rank):
         block = Block.__new__(Block)
         block.owner = owner
         block.bucket = None
+        block.ext = SimpleNamespace(linear_fc2=torch.nn.Identity())
         block.extra = [torch.empty(shape) for shape in ((6, 4), (4, 3))]
         block.params = [[torch.empty_like(p), torch.empty_like(p)] for p in block.extra]
         for extra in block.extra:
             extra.main_grad = torch.zeros_like(extra)
         owner.blocks.append(block)
-    for group in (4, 8):
-        owner.share_replica_gradients(group)
+    for group, schedule in (
+        (4, "ready"),
+        (4, "fc2_early"),
+        (4, "prev_layer"),
+        (4, "split"),
+        (8, "split"),
+        (8, "ready"),
+    ):
+        owner.share_replica_gradients(group, schedule)
+        owner.training = True
         for update in range(2):
             owner.stats = {"merged": 0, "buckets": 0}
             expected = {}
@@ -125,6 +134,8 @@ def check_packed_gradients(rank):
             for micro in range(2):
                 for i in reversed(range(len(owner.blocks))):
                     b = owner.blocks[i]
+                    if b.entry_bucket is not None:
+                        b.entry_bucket.enter_previous(None)
                     for projection, p in enumerate(b.extra):
                         assert not torch.count_nonzero(p.main_grad)
                         value = i * 100 + projection * 10 + micro * 2 + 1
@@ -132,12 +143,15 @@ def check_packed_gradients(rank):
                         for r in range(2):
                             if b.send[r]:
                                 expected[i, projection, (i + r) % 2] += value + r
+                    x = torch.ones(1, requires_grad=True)
+                    b.ext.linear_fc2(x).sum().backward()
                     b.ready(None)
-                assert owner.inflight is None
+                assert owner.inflight is None and owner.deferred is None
                 for (i, projection, j), number in expected.items():
                     g = owner.blocks[i].params[projection][j].main_grad
                     torch.testing.assert_close(g, torch.full_like(g, number), rtol=0, atol=0)
             assert owner.stats == {"merged": 38, "buckets": 2 * len(owner.buckets)}
+        owner.training = False
     owner.share_replica_gradients()
     assert all(b.bucket is None for b in owner.blocks)
 

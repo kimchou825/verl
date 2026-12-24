@@ -77,14 +77,22 @@ def destinations(layout, rank):
 class ReplicaGradBucket:
     """One group of adjacent layers sharing a pair of peer-ordered send tensors."""
 
-    def __init__(self, blocks, buffers):
+    def __init__(self, blocks, buffers, schedule, previous):
         self.blocks = blocks
         self.owner = blocks[0].owner
         self.send_buffers = [buffer[: len(blocks)] for buffer in buffers]
         self.ready_count = 0
+        self.work = [None, None]
+        self.early_fc2 = schedule in ("fc2_early", "split")
+        self.defer = previous is not None and schedule in ("prev_layer", "split")
+        self.fc2_hook = None
         for index, block in enumerate(blocks):
             block.bucket = self
             self.bind(block, index)
+        if self.early_fc2:
+            self.fc2_hook = blocks[0].ext.linear_fc2.register_forward_pre_hook(self.watch_fc2)
+        if self.defer:
+            previous.entry_bucket = self
 
     def bind(self, block, slot):
         for param, buffer in zip(block.extra, self.send_buffers, strict=True):
@@ -106,12 +114,11 @@ class ReplicaGradBucket:
         self.targets = [(self.blocks[layer], index) for _, layer, index in sorted(entries)]
 
     @torch.no_grad()
-    def launch(self):
-        self.work = []
-        for send in self.send_buffers:
-            receive = send.new_empty((len(self.targets), *send.shape[1:]))
-            handle = dist.all_to_all_single(receive, send, self.recv, self.send, group=self.owner.group, async_op=True)
-            self.work.append((handle, receive))
+    def launch(self, projection):
+        send = self.send_buffers[projection]
+        receive = send.new_empty((len(self.targets), *send.shape[1:]))
+        handle = dist.all_to_all_single(receive, send, self.recv, self.send, group=self.owner.group, async_op=True)
+        self.work[projection] = (handle, receive)
 
     @torch.no_grad()
     def finish(self):
@@ -122,9 +129,48 @@ class ReplicaGradBucket:
             for (block, index), row in zip(self.targets, receive.unbind(), strict=True):
                 block.params[projection][index].main_grad.add_(row)
             self.send_buffers[projection].zero_()
-        self.work.clear()
+        self.work = [None, None]
         self.owner.stats["merged"] += len(self.blocks)
         self.owner.stats["buckets"] += 1
+
+    def watch_fc2(self, module, inputs):
+        if self.owner.training and inputs[0].requires_grad:
+            inputs[0].register_hook(self.fc2_ready)
+
+    def fc2_ready(self, grad):
+        # This is the last FC2 in backward order. FC1 of this layer is still computing.
+        if self.ready_count != len(self.blocks) - 1:
+            raise RuntimeError("Unexpected backward order for packed replica gradients")
+        self.drain()
+        owner = self.owner
+        owner.stream.wait_stream(owner.device_module.current_stream())
+        with owner.device_module.stream(owner.stream):
+            self.launch(1)
+        return grad
+
+    def drain(self):
+        owner = self.owner
+        if owner.inflight is not None:
+            with owner.device_module.stream(owner.stream):
+                owner.inflight.finish()
+            owner.device_module.current_stream().wait_stream(owner.stream)
+            owner.inflight = None
+
+    def submit(self):
+        owner = self.owner
+        owner.stream.wait_stream(owner.device_module.current_stream())
+        with owner.device_module.stream(owner.stream):
+            self.launch(0)
+            if not self.early_fc2:
+                self.launch(1)
+        owner.inflight = self
+
+    def enter_previous(self, grad):
+        if self.owner.deferred is not self:
+            raise RuntimeError("Previous layer reached before its replica bucket was ready")
+        self.owner.deferred = None
+        self.submit()
+        return grad
 
     def ready(self):
         self.ready_count += 1
@@ -132,20 +178,17 @@ class ReplicaGradBucket:
             return
         self.ready_count = 0
         owner = self.owner
-        compute = owner.device_module.current_stream()
-        with owner.device_module.stream(owner.stream):
-            if owner.inflight is not None:
-                # The next group will reuse this bank. Its return transfer ran
-                # while the current group's weight gradients were computed.
-                owner.inflight.finish()
-                compute.wait_stream(owner.stream)
-            owner.stream.wait_stream(compute)
-            self.launch()
-            owner.inflight = self
-            if self.blocks[0] is owner.blocks[0]:
-                self.finish()
-                owner.inflight = None
-                compute.wait_stream(owner.stream)
+        if not self.early_fc2:
+            self.drain()
+        elif self.work[1] is None:
+            raise RuntimeError("Early FC2 exchange requires separate FC2 backward execution")
+        if self.defer:
+            owner.deferred = self
+        else:
+            self.submit()
+        # No earlier expert layer exists at the bottom of a microbatch.
+        if self.blocks[0] is owner.blocks[0]:
+            self.drain()
 
 
 class Block:
@@ -171,6 +214,7 @@ class Block:
         self.pending = None
         self.next = None
         self.bucket = None
+        self.entry_bucket = None
 
     @torch.no_grad()
     def migrate(self, target):
@@ -276,6 +320,12 @@ def dispatcher_type():
                 x.register_hook(self.block.ready)
             return x, c, p
 
+        def combine_preprocess(self, hidden_states):
+            bucket = self.block.entry_bucket
+            if bucket is not None and self.block.owner.training and hidden_states.requires_grad:
+                hidden_states.register_hook(bucket.enter_previous)
+            return super().combine_preprocess(hidden_states)
+
         def combine_postprocess(self, hidden_states):
             return super().combine_postprocess(hidden_states.index_select(0, self.undo))
 
@@ -286,6 +336,7 @@ class ResidentExperts:
     interval = 10
     buckets = ()
     inflight = None
+    deferred = None
 
     def __init__(self, model, optimizer, overlap):
         from megatron.core.transformer.moe.moe_layer import MoELayer
@@ -364,6 +415,7 @@ class ResidentExperts:
                 expected = len(self.blocks) * (self.micro_count if self.share_grad else 1)
                 if (
                     self.inflight is not None
+                    or self.deferred is not None
                     or self.stats["merged"] != expected
                     or any(b.remaining for b in self.blocks)
                 ):
@@ -373,18 +425,32 @@ class ResidentExperts:
 
         cfg.finalize_model_grads_func = finish
 
-    def share_replica_gradients(self, bucket_layers=1):
+    def share_replica_gradients(self, bucket_layers=1, schedule="ready"):
         """Reuse FC1/FC2 replica gradients across layers, merging after each microbatch."""
-        if self.training or self.inflight is not None:
+        if self.training or self.inflight is not None or self.deferred is not None:
             raise ValueError("Sharing replica gradients requires idle expert layers")
+        if schedule not in ("ready", "fc2_early", "prev_layer", "split"):
+            raise ValueError(f"Unknown expert replica gradient schedule: {schedule}")
+        if schedule != "ready" and bucket_layers == 1:
+            raise ValueError("Projection scheduling requires multi-layer gradient buckets")
         if not 1 <= bucket_layers <= len(self.blocks) or (bucket_layers > 1 and not self.overlap):
             raise ValueError("Multi-layer replica gradients require hcc_overlap and a valid layer count")
+        for bucket in self.buckets:
+            if bucket.fc2_hook is not None:
+                bucket.fc2_hook.remove()
+        for block in self.blocks:
+            block.entry_bucket = None
         if bucket_layers > 1:
             buffers = [
                 [p.main_grad.new_zeros((bucket_layers, *p.shape)) for p in self.blocks[0].extra] for _ in range(2)
             ]
             self.buckets = [
-                ReplicaGradBucket(self.blocks[i : i + bucket_layers], buffers[(i // bucket_layers) % 2])
+                ReplicaGradBucket(
+                    self.blocks[i : i + bucket_layers],
+                    buffers[(i // bucket_layers) % 2],
+                    schedule,
+                    self.blocks[i - 1] if i else None,
+                )
                 for i in range(0, len(self.blocks), bucket_layers)
             ]
             if self.layout is not None:

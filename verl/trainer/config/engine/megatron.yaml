@@ -18,6 +18,8 @@ expert_model_parallel_size: 1
 expert_replica_placement: null
 # Adjacent MoE layers per replica gradient exchange in hcc_overlap.
 expert_replica_grad_bucket_layers: 1
+# Packed replica gradient exchange timing: ready, fc2_early, prev_layer or split.
+expert_replica_grad_schedule: ready
 
 # expert tensor parallel size (null to be same as TP)
 expert_tensor_parallel_size: null

@@ -52,6 +52,17 @@ flight. Both projections are exchanged separately. For 48 layers a group of
 4 or 8 needs 24 or 12 gradient all-to-alls per microbatch, respectively.
 The two send banks hold twice the group size in layers of gradients.
 
+For multi-layer buckets, set `actor_rollout_ref.actor.megatron.expert_replica_grad_schedule`
+to choose when to issue the exchanges during backward:
+
+* `ready` (default) sends both projections after all gradients in the group are ready.
+* `fc2_early` sends FC2 when the last FC2 input gradient arrives and FC1 at group completion.
+* `prev_layer` sends both as the next lower layer enters expert backward.
+* `split` sends FC2 early and sends FC1 at that lower layer's backward entry.
+
+The lowest group drains before the microbatch ends. Early FC2 requires a
+separate FC2 module and immediate weight-gradient accumulation.
+
 The actor waits for gradient transfers before clipping and the optimizer step.
 Both modes keep the optimizer on the GPU. The example reserves a smaller
 fraction of GPU memory for vLLM so its KV cache can wake up after training.
