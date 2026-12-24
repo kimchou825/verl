@@ -51,6 +51,7 @@ actor_rollout_ref:
       expert_replica_placement: null
       expert_replica_grad_bucket_layers: 1
       expert_replica_grad_schedule: ready
+      expert_replica_permutation: logical
       expert_tensor_parallel_size: null
       pipeline_model_parallel_size: 1
       virtual_pipeline_model_parallel_size: null
@@ -255,6 +256,7 @@ actor_rollout_ref:
       expert_replica_placement: null
       expert_replica_grad_bucket_layers: 1
       expert_replica_grad_schedule: ready
+      expert_replica_permutation: logical
       expert_tensor_parallel_size: ${oc.select:actor_rollout_ref.actor.megatron.expert_tensor_parallel_size,null}
       pipeline_model_parallel_size: ${oc.select:actor_rollout_ref.actor.megatron.pipeline_model_parallel_size,1}
       virtual_pipeline_model_parallel_size: ${oc.select:actor_rollout_ref.actor.megatron.virtual_pipeline_model_parallel_size,null}
@@ -605,6 +607,7 @@ critic:
     expert_replica_placement: null
     expert_replica_grad_bucket_layers: 1
     expert_replica_grad_schedule: ready
+    expert_replica_permutation: logical
     expert_tensor_parallel_size: null
     pipeline_model_parallel_size: 1
     virtual_pipeline_model_parallel_size: null

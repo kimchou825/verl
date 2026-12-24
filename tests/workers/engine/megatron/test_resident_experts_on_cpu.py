@@ -29,9 +29,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "verl/workers/engin
 from utils.hcc_placement import ExpertPlacementOptimizer  # noqa: E402
 from utils.resident_experts import (  # noqa: E402
     Block,
+    PermuteRows,
     ResidentExperts,
     destinations,
+    inverse_order,
     migration_plan,
+    physical_routes,
     solve,
     transfers,
     window_loads,
@@ -254,6 +257,37 @@ def test_sparse_transfer():
         assert send == recv == [int(i == peer) for i in range(3)]
 
 
+def test_permutation_and_gradients():
+    # Two ranks, one replica per rank, with a different owner chosen for each sender.
+    layout = np.array([[2, 0, 1], [1, 3, 2]])
+    mask = torch.tensor([[1, 1, 0, 0], [0, 1, 1, 0], [0, 1, 0, 1], [0, 0, 0, 0]], dtype=torch.bool)
+    for rank in range(2):
+        dest = torch.tensor(destinations(layout, rank))
+        scores = torch.randn(mask.shape, dtype=torch.float64, requires_grad=True)
+        x = torch.randn((len(mask), 5), dtype=torch.float64, requires_grad=True)
+        logical, token = mask.T.nonzero(as_tuple=True)
+        order = dest[logical].argsort(stable=True)
+        inv = inverse_order(order)
+        torch.testing.assert_close(inv, order.argsort())
+        physical, probs = physical_routes(mask, scores, dest, layout.size)
+        slots, ptoken = physical.T.nonzero(as_tuple=True)
+        assert torch.equal(torch.from_numpy(layout.ravel())[slots], logical[order])
+        assert torch.equal(token[order], ptoken)
+        y = x[token]
+        outputs = []
+        for a, b in (
+            (y[order], scores[token, logical][order]),
+            (PermuteRows.apply(y, order, inv), PermuteRows.apply(scores[token, logical], order, inv)),
+            (x[ptoken], probs[ptoken, slots]),
+        ):
+            v = torch.zeros_like(x).index_add(0, ptoken, a * b[:, None])
+            outputs.append((v, *torch.autograd.grad(v.square().sum(), (x, scores), retain_graph=True)))
+        for other in outputs[1:]:
+            for a, b in zip(outputs[0], other, strict=True):
+                torch.testing.assert_close(a, b, rtol=0, atol=0)
+    assert inverse_order(torch.empty(0, dtype=torch.long)).numel() == 0
+
+
 def test_window_loads():
     # First update, remaining nine updates in the first period, and the next whole period.
     row = torch.tensor([[1, 9, 0, 11]])
@@ -273,6 +307,7 @@ def test_export():
 
 
 if __name__ == "__main__":
+    test_permutation_and_gradients()
     test_repeated_replica_load()
     test_one_instance_per_rank()
     test_sparse_transfer()

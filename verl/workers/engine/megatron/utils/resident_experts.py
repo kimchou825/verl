@@ -74,6 +74,32 @@ def destinations(layout, rank):
     return [next((s for s in group if s // layout.shape[1] == rank), group[rank % len(group)]) for group in slots]
 
 
+def inverse_order(order):
+    """The routed rows are unique even when several rows share a token."""
+    positions = torch.arange(order.numel(), device=order.device, dtype=order.dtype)
+    return torch.empty_like(order).scatter_(0, order, positions)
+
+
+class PermuteRows(torch.autograd.Function):
+    """For a row permutation the transpose is a gather by its inverse."""
+
+    @staticmethod
+    def forward(ctx, values, order, inverse):
+        ctx.save_for_backward(inverse)
+        return values.index_select(0, order)
+
+    @staticmethod
+    def backward(ctx, grad):
+        (inverse,) = ctx.saved_tensors
+        return grad.index_select(0, inverse), None, None
+
+
+def physical_routes(mask, probs, dest, slots):
+    """Place the mask and scores in the same slots before Megatron groups tokens."""
+    shape = (mask.size(0), slots)
+    return mask.new_zeros(shape).index_copy_(1, dest, mask), probs.new_zeros(shape).index_copy_(1, dest, probs)
+
+
 class ReplicaGradBucket:
     """One group of adjacent layers sharing a pair of peer-ordered send tensors."""
 
@@ -242,7 +268,12 @@ class Block:
 
     def configure(self, layout):
         self.src, self.send, self.recv, _ = transfers(self.current, layout[:, -1:], self.group.rank())
-        self.dest = torch.tensor(destinations(layout, self.group.rank()), device=self.extra[0].device)
+        dest = destinations(layout, self.group.rank())
+        self.dest = torch.tensor(dest, device=self.extra[0].device)
+        if self.owner.permutation == "fused":
+            logical = np.full(layout.size, -1, dtype=np.int32)
+            logical[dest] = np.arange(len(dest))
+            self.slot_sources = torch.as_tensor(logical, device=self.dest.device)
 
     @torch.no_grad()
     def refresh(self):
@@ -300,18 +331,34 @@ def dispatcher_type():
 
     class ResidentDispatcher(MoEAlltoAllTokenDispatcher):
         def preprocess(self, mask):
+            if self.block.owner.permutation in ("direct", "fused"):
+                return super().preprocess(mask)
             physical = mask.new_zeros((mask.size(0), self.config.num_moe_experts))
             physical.index_copy_(1, self.block.dest, mask)
             return super().preprocess(physical)
 
         def dispatch_preprocess(self, hidden_states, routing_map, probs):
             self.block.begin_layer()
+            mode = self.block.owner.permutation
+            if mode in ("direct", "fused"):
+                if mode == "direct":
+                    routing_map, probs = physical_routes(
+                        routing_map, probs, self.block.dest, self.config.num_moe_experts
+                    )
+                else:
+                    from .replica_routes import FusedRoutes
+
+                    routing_map, probs = FusedRoutes.apply(routing_map, probs, self.block.dest, self.block.slot_sources)
+                return super().dispatch_preprocess(hidden_states, routing_map, probs)
             # Accumulate top-k outputs and input gradients in logical expert order.
             x, p = super().dispatch_preprocess(hidden_states, routing_map, probs)
             counts = routing_map.sum(0)
             physical = torch.repeat_interleave(self.block.dest, counts, output_size=x.size(0))
             order = physical.argsort(stable=True)
-            self.undo = order.argsort()
+            self.undo = inverse_order(order) if mode in ("scatter", "both") else order.argsort()
+            if mode in ("gather", "both"):
+                self.order = order
+                return PermuteRows.apply(x, order, self.undo), PermuteRows.apply(p, order, self.undo)
             return x.index_select(0, order), p.index_select(0, order)
 
         def dispatch_postprocess(self, *args, **kwargs):
@@ -327,6 +374,13 @@ def dispatcher_type():
             return super().combine_preprocess(hidden_states)
 
         def combine_postprocess(self, hidden_states):
+            mode = self.block.owner.permutation
+            if mode in ("direct", "fused"):
+                return super().combine_postprocess(hidden_states)
+            if mode in ("gather", "both"):
+                values = PermuteRows.apply(hidden_states, self.undo, self.order)
+                self.order = self.undo = None
+                return super().combine_postprocess(values)
             return super().combine_postprocess(hidden_states.index_select(0, self.undo))
 
     return ResidentDispatcher
@@ -338,7 +392,7 @@ class ResidentExperts:
     inflight = None
     deferred = None
 
-    def __init__(self, model, optimizer, overlap):
+    def __init__(self, model, optimizer, overlap, permutation="logical"):
         from megatron.core.transformer.moe.moe_layer import MoELayer
         from megatron.core.transformer.moe.moe_utils import get_default_pg_collection
         from megatron.core.utils import get_model_config
@@ -352,6 +406,9 @@ class ResidentExperts:
         self.tp = pg.tp.size()
         self.share_grad = False
         self.overlap = overlap
+        if permutation not in ("logical", "gather", "scatter", "both", "direct", "fused"):
+            raise ValueError(f"Unknown replica permutation mode: {permutation}")
+        self.permutation = permutation
         layers = [m for m in model.modules() if isinstance(m, MoELayer)]
         if (
             self.size != dist.get_world_size()

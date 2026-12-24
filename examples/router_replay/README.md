@@ -67,6 +67,26 @@ The actor waits for gradient transfers before clipping and the optimizer step.
 Both modes keep the optimizer on the GPU. The example reserves a smaller
 fraction of GPU memory for vLLM so its KV cache can wake up after training.
 
+### Token permutation for resident experts
+
+Set `actor_rollout_ref.actor.megatron.expert_replica_permutation` to select the
+token ordering. This is independent of the timing of gradient exchanges.
+
+| Mode | Ordering and gradient behavior |
+| --- | --- |
+| `logical` | Default. Group by logical expert ID, reorder for transport, then undo that reordering before accumulating outputs. |
+| `gather` | Preserve logical order. Apply the inverse permutation to the gradient of each one-to-one row reordering. |
+| `scatter` | Preserve logical order. Build the inverse by scattering consecutive row positions. |
+| `both` | Use both the inverse gather and scatter optimizations. |
+| `direct` | Pass the routing mask and scores in physical slot order to the native dispatcher. |
+| `fused` | Use one Triton kernel to produce the physical mask and scores in expert-major storage on GPU. |
+
+`direct` and `fused` remove the extra post-permute hidden-state gathers.
+They preserve the selected logical experts but change the order in which a
+token's expert outputs and input gradients are summed. BF16 updates can
+therefore differ from `logical`. The inverse-gather backward applies only to
+the one-to-one reordering, never to Megatron's original top-k token expansion.
+
 ## Configuration
 
 ### RouterReplayConfig Parameters
