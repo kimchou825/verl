@@ -50,6 +50,7 @@ def check_shared_gradients(rank, overlap):
     for _ in range(4):
         block = Block.__new__(Block)
         block.owner = owner
+        block.bucket = None
         block.group = dist.group.WORLD
         block.src = [0]
         block.send = block.recv = [rank, 1 - rank]
@@ -82,6 +83,63 @@ def check_shared_gradients(rank, overlap):
                 )
     assert owner.stats["merged"] == 8
     assert all(block.remaining == 0 for block in owner.blocks)
+
+
+def check_packed_gradients(rank):
+    """Check peer ordering, bank reuse, reconfiguration and a partial bucket."""
+    owner = ResidentExperts.__new__(ResidentExperts)
+    owner.training = False
+    owner.overlap = True
+    owner.device_module = torch.cpu
+    owner.stream = torch.cpu.Stream()
+    owner.group = dist.group.WORLD
+    owner.layout = None
+    owner.blocks = []
+    for _ in range(19):
+        block = Block.__new__(Block)
+        block.owner = owner
+        block.bucket = None
+        block.extra = [torch.empty(shape) for shape in ((6, 4), (4, 3))]
+        block.params = [[torch.empty_like(p), torch.empty_like(p)] for p in block.extra]
+        for extra in block.extra:
+            extra.main_grad = torch.zeros_like(extra)
+        owner.blocks.append(block)
+    for group in (4, 8):
+        owner.share_replica_gradients(group)
+        for update in range(2):
+            owner.stats = {"merged": 0, "buckets": 0}
+            expected = {}
+            for i, b in enumerate(owner.blocks):
+                b.remaining = 2
+                # Some layers return two replicas to one rank, leaving the other empty.
+                peers = [(i + update) % 2, (i // 2 + update) % 2]
+                b.recv = [int(r == peers[rank]) for r in range(2)]
+                b.send = [int(peers[r] == rank) for r in range(2)]
+                b.src = [(i + r) % 2 for r in range(2) if b.send[r]]
+                for projection, params in enumerate(b.params):
+                    for j, param in enumerate(params):
+                        param.main_grad = torch.zeros_like(param)
+                        expected[i, projection, j] = 0
+            for bucket in owner.buckets:
+                bucket.configure()
+            for micro in range(2):
+                for i in reversed(range(len(owner.blocks))):
+                    b = owner.blocks[i]
+                    for projection, p in enumerate(b.extra):
+                        assert not torch.count_nonzero(p.main_grad)
+                        value = i * 100 + projection * 10 + micro * 2 + 1
+                        p.main_grad.add_(value + rank)
+                        for r in range(2):
+                            if b.send[r]:
+                                expected[i, projection, (i + r) % 2] += value + r
+                    b.ready(None)
+                assert owner.inflight is None
+                for (i, projection, j), number in expected.items():
+                    g = owner.blocks[i].params[projection][j].main_grad
+                    torch.testing.assert_close(g, torch.full_like(g, number), rtol=0, atol=0)
+            assert owner.stats == {"merged": 38, "buckets": 2 * len(owner.buckets)}
+    owner.share_replica_gradients()
+    assert all(b.bucket is None for b in owner.blocks)
 
 
 def run_rank(rank, rendezvous):
@@ -132,6 +190,7 @@ def run_rank(rank, rendezvous):
         torch.testing.assert_close(w, ref[e], rtol=0, atol=0)
     check_shared_gradients(rank, False)
     check_shared_gradients(rank, True)
+    check_packed_gradients(rank)
     dist.destroy_process_group()
 
 

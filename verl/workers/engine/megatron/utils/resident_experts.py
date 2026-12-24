@@ -74,6 +74,80 @@ def destinations(layout, rank):
     return [next((s for s in group if s // layout.shape[1] == rank), group[rank % len(group)]) for group in slots]
 
 
+class ReplicaGradBucket:
+    """One group of adjacent layers sharing a pair of peer-ordered send tensors."""
+
+    def __init__(self, blocks, buffers):
+        self.blocks = blocks
+        self.owner = blocks[0].owner
+        self.send_buffers = [buffer[: len(blocks)] for buffer in buffers]
+        self.ready_count = 0
+        for index, block in enumerate(blocks):
+            block.bucket = self
+            self.bind(block, index)
+
+    def bind(self, block, slot):
+        for param, buffer in zip(block.extra, self.send_buffers, strict=True):
+            if param.shape != buffer.shape[1:]:
+                raise ValueError("Packed replica gradients require identical expert shapes")
+            param.main_grad = buffer[slot]
+
+    def configure(self):
+        # Invert the weight-refresh exchange. Each peer holds one replica per
+        # layer. Both ends order a peer's rows by ascending layer index.
+        self.send = np.sum([b.recv for b in self.blocks], axis=0).tolist()
+        self.recv = np.sum([b.send for b in self.blocks], axis=0).tolist()
+        for slot, block in enumerate(sorted(self.blocks, key=lambda b: b.recv.index(1))):
+            self.bind(block, slot)
+        entries = []
+        for layer, block in enumerate(self.blocks):
+            for peer, index in zip(np.flatnonzero(block.send), block.src, strict=True):
+                entries.append((peer, layer, index))
+        self.targets = [(self.blocks[layer], index) for _, layer, index in sorted(entries)]
+
+    @torch.no_grad()
+    def launch(self):
+        self.work = []
+        for send in self.send_buffers:
+            receive = send.new_empty((len(self.targets), *send.shape[1:]))
+            handle = dist.all_to_all_single(receive, send, self.recv, self.send, group=self.owner.group, async_op=True)
+            self.work.append((handle, receive))
+
+    @torch.no_grad()
+    def finish(self):
+        for projection, (handle, receive) in enumerate(self.work):
+            handle.wait()
+            # Multiple peers may return gradients to the same primary. Preserve
+            # the synchronous implementation's order within each layer.
+            for (block, index), row in zip(self.targets, receive.unbind(), strict=True):
+                block.params[projection][index].main_grad.add_(row)
+            self.send_buffers[projection].zero_()
+        self.work.clear()
+        self.owner.stats["merged"] += len(self.blocks)
+        self.owner.stats["buckets"] += 1
+
+    def ready(self):
+        self.ready_count += 1
+        if self.ready_count != len(self.blocks):
+            return
+        self.ready_count = 0
+        owner = self.owner
+        compute = owner.device_module.current_stream()
+        with owner.device_module.stream(owner.stream):
+            if owner.inflight is not None:
+                # The next group will reuse this bank. Its return transfer ran
+                # while the current group's weight gradients were computed.
+                owner.inflight.finish()
+                compute.wait_stream(owner.stream)
+            owner.stream.wait_stream(compute)
+            self.launch()
+            owner.inflight = self
+            if self.blocks[0] is owner.blocks[0]:
+                self.finish()
+                owner.inflight = None
+                compute.wait_stream(owner.stream)
+
+
 class Block:
     def __init__(self, layer, pg, dispatcher, width, controller):
         self.layer, self.native = layer, layer.experts
@@ -96,6 +170,7 @@ class Block:
         self.current = controller.identity
         self.pending = None
         self.next = None
+        self.bucket = None
 
     @torch.no_grad()
     def migrate(self, target):
@@ -153,7 +228,9 @@ class Block:
     def ready(self, grad):
         # The fused FC1 backward has written both wgrads when its input gradient arrives.
         self.remaining -= 1
-        if self.owner.overlap and (self.owner.share_grad or self.remaining == 0):
+        if self.bucket is not None:
+            self.bucket.ready()
+        elif self.owner.overlap and (self.owner.share_grad or self.remaining == 0):
             compute = self.owner.device_module.current_stream()
             if self.owner.share_grad:
                 # The preceding merge can run through this layer's backward.
@@ -207,6 +284,8 @@ def dispatcher_type():
 
 class ResidentExperts:
     interval = 10
+    buckets = ()
+    inflight = None
 
     def __init__(self, model, optimizer, overlap):
         from megatron.core.transformer.moe.moe_layer import MoELayer
@@ -283,18 +362,44 @@ class ResidentExperts:
                     for b in reversed(self.blocks):
                         b.merge()
                 expected = len(self.blocks) * (self.micro_count if self.share_grad else 1)
-                if self.stats["merged"] != expected or any(b.remaining for b in self.blocks):
+                if (
+                    self.inflight is not None
+                    or self.stats["merged"] != expected
+                    or any(b.remaining for b in self.blocks)
+                ):
                     raise RuntimeError("Incomplete expert gradient accumulation")
                 self.detach()
             return finalize(*args, **kwargs)
 
         cfg.finalize_model_grads_func = finish
 
-    def share_replica_gradients(self):
+    def share_replica_gradients(self, bucket_layers=1):
         """Reuse FC1/FC2 replica gradients across layers, merging after each microbatch."""
-        if self.training:
+        if self.training or self.inflight is not None:
             raise ValueError("Sharing replica gradients requires idle expert layers")
+        if not 1 <= bucket_layers <= len(self.blocks) or (bucket_layers > 1 and not self.overlap):
+            raise ValueError("Multi-layer replica gradients require hcc_overlap and a valid layer count")
+        if bucket_layers > 1:
+            buffers = [
+                [p.main_grad.new_zeros((bucket_layers, *p.shape)) for p in self.blocks[0].extra] for _ in range(2)
+            ]
+            self.buckets = [
+                ReplicaGradBucket(self.blocks[i : i + bucket_layers], buffers[(i // bucket_layers) % 2])
+                for i in range(0, len(self.blocks), bucket_layers)
+            ]
+            if self.layout is not None:
+                for bucket in self.buckets:
+                    bucket.configure()
+            self.share_grad = True
+            return
         banks = 2 if self.overlap else 1
+        if self.buckets:
+            for block in self.blocks:
+                block.bucket = None
+            for block in self.blocks[:banks]:
+                for param in block.extra:
+                    param.main_grad = torch.zeros_like(param.main_grad)
+            self.buckets = ()
         for index, block in enumerate(self.blocks[banks:], start=banks):
             for param, shared in zip(block.extra, self.blocks[index % banks].extra, strict=True):
                 if param.shape != shared.shape:
@@ -381,9 +486,11 @@ class ResidentExperts:
         for b, row in zip(self.blocks, self.layout, strict=True):
             self.stats["moved"] += b.migrate(row[:, :-1])
             b.configure(row)
+        for bucket in self.buckets:
+            bucket.configure()
 
     def __call__(self, data, forward_only):
-        self.stats = dict(scheduled=False, moved=0, merged=0)
+        self.stats = dict(scheduled=False, moved=0, merged=0, buckets=0)
         if not forward_only:
             self.schedule(data)
         if self.layout is None:

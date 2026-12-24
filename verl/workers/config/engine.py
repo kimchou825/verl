@@ -210,6 +210,7 @@ class McoreEngineConfig(EngineConfig):
     tensor_model_parallel_size: int = 1
     expert_model_parallel_size: int = 1
     expert_replica_placement: Optional[str] = None
+    expert_replica_grad_bucket_layers: int = 1
     expert_tensor_parallel_size: Optional[int] = None
     pipeline_model_parallel_size: int = 1
     virtual_pipeline_model_parallel_size: Optional[int] = None

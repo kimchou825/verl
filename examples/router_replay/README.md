@@ -44,6 +44,14 @@ of instances, including the primary.
   return and clear its replica gradients while the preceding layer computes
   its backward pass. The next microbatch starts after the last merge.
 
+Set `actor_rollout_ref.actor.megatron.expert_replica_grad_bucket_layers` to
+`4` or `8` with `hcc_overlap` to exchange several adjacent layers at once.
+The default `1` uses the layer-wise double buffer. Each larger group writes
+directly into peer-ordered views of one bank while the previous bank is in
+flight. Both projections are exchanged separately. For 48 layers a group of
+4 or 8 needs 24 or 12 gradient all-to-alls per microbatch, respectively.
+The two send banks hold twice the group size in layers of gradients.
+
 The actor waits for gradient transfers before clipping and the optimizer step.
 Both modes keep the optimizer on the GPU. The example reserves a smaller
 fraction of GPU memory for vLLM so its KV cache can wake up after training.
