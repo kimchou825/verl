@@ -100,6 +100,22 @@ def physical_routes(mask, probs, dest, slots):
     return mask.new_zeros(shape).index_copy_(1, dest, mask), probs.new_zeros(shape).index_copy_(1, dest, probs)
 
 
+class ReplicaLinear(torch.autograd.Function):
+    """Write this replica's weight gradient into its current FP32 merge slot."""
+
+    @staticmethod
+    def forward(ctx, x, weight):
+        ctx.save_for_backward(x, weight)
+        return torch.nn.functional.linear(x, weight)
+
+    @staticmethod
+    def backward(ctx, grad):
+        x, weight = ctx.saved_tensors
+        dx = grad @ weight
+        weight.main_grad.add_(torch.mm(grad.T, x, out_dtype=torch.float32))
+        return dx, None
+
+
 class ReplicaGradBucket:
     """One group of adjacent layers sharing a pair of peer-ordered send tensors."""
 
@@ -115,7 +131,7 @@ class ReplicaGradBucket:
         for index, block in enumerate(blocks):
             block.bucket = self
             self.bind(block, index)
-        if self.early_fc2:
+        if self.early_fc2 and self.owner.permutation != "fused_split":
             self.fc2_hook = blocks[0].ext.linear_fc2.register_forward_pre_hook(self.watch_fc2)
         if self.defer:
             previous.entry_bucket = self
@@ -242,6 +258,21 @@ class Block:
         self.bucket = None
         self.entry_bucket = None
 
+    def replica_forward(self, x, probs):
+        from megatron.core.fusions.fused_bias_swiglu import weighted_bias_swiglu_impl
+
+        cfg = self.layer.config
+        first, second = self.extra
+        h = ReplicaLinear.apply(x, first)
+        if cfg.bias_activation_fusion:
+            h = weighted_bias_swiglu_impl(h, None, probs[:, None], cfg.activation_func_fp8_input_store)
+        else:
+            gate, up = h.chunk(2, dim=-1)
+            h = (cfg.activation_func(gate) * up * probs[:, None]).to(h.dtype)
+        if h.requires_grad and self.bucket and self.bucket.early_fc2 and self.bucket.blocks[0] is self:
+            h.register_hook(self.bucket.fc2_ready)
+        return ReplicaLinear.apply(h, second)
+
     @torch.no_grad()
     def migrate(self, target):
         if np.array_equal(self.current, target):
@@ -270,7 +301,7 @@ class Block:
         self.src, self.send, self.recv, _ = transfers(self.current, layout[:, -1:], self.group.rank())
         dest = destinations(layout, self.group.rank())
         self.dest = torch.tensor(dest, device=self.extra[0].device)
-        if self.owner.permutation == "fused":
+        if self.owner.permutation in ("fused", "fused_split"):
             logical = np.full(layout.size, -1, dtype=np.int32)
             logical[dest] = np.arange(len(dest))
             self.slot_sources = torch.as_tensor(logical, device=self.dest.device)
@@ -331,7 +362,7 @@ def dispatcher_type():
 
     class ResidentDispatcher(MoEAlltoAllTokenDispatcher):
         def preprocess(self, mask):
-            if self.block.owner.permutation in ("direct", "fused"):
+            if self.block.owner.permutation in ("direct", "fused", "fused_split"):
                 return super().preprocess(mask)
             physical = mask.new_zeros((mask.size(0), self.config.num_moe_experts))
             physical.index_copy_(1, self.block.dest, mask)
@@ -340,7 +371,7 @@ def dispatcher_type():
         def dispatch_preprocess(self, hidden_states, routing_map, probs):
             self.block.begin_layer()
             mode = self.block.owner.permutation
-            if mode in ("direct", "fused"):
+            if mode in ("direct", "fused", "fused_split"):
                 if mode == "direct":
                     routing_map, probs = physical_routes(
                         routing_map, probs, self.block.dest, self.config.num_moe_experts
@@ -365,9 +396,26 @@ def dispatcher_type():
             x, c, p = super().dispatch_postprocess(*args, **kwargs)
             if self.block.owner.training and x.requires_grad:
                 x.register_hook(self.block.ready)
+            if self.block.owner.permutation == "fused_split":
+                # The dispatcher has already synchronized the CPU expert counts.
+                n = int(c[-1])
+                sizes = (x.size(0) - n, n)
+                x, xr = x.split(sizes)
+                p, pr = p.split(sizes)
+                side = self.block.owner.replica_stream
+                side.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(side):
+                    self.replica_output = self.block.replica_forward(xr, pr)
+                c = c[:-1]
             return x, c, p
 
         def combine_preprocess(self, hidden_states):
+            if self.block.owner.permutation == "fused_split":
+                main = torch.cuda.current_stream()
+                main.wait_stream(self.block.owner.replica_stream)
+                self.replica_output.record_stream(main)
+                hidden_states = torch.cat((hidden_states, self.replica_output), dim=0)
+                self.replica_output = None
             bucket = self.block.entry_bucket
             if bucket is not None and self.block.owner.training and hidden_states.requires_grad:
                 hidden_states.register_hook(bucket.enter_previous)
@@ -375,7 +423,7 @@ def dispatcher_type():
 
         def combine_postprocess(self, hidden_states):
             mode = self.block.owner.permutation
-            if mode in ("direct", "fused"):
+            if mode in ("direct", "fused", "fused_split"):
                 return super().combine_postprocess(hidden_states)
             if mode in ("gather", "both"):
                 values = PermuteRows.apply(hidden_states, self.undo, self.order)
@@ -387,6 +435,7 @@ def dispatcher_type():
 
 
 class ResidentExperts:
+    replica_stream = None
     interval = 10
     buckets = ()
     inflight = None
@@ -406,7 +455,7 @@ class ResidentExperts:
         self.tp = pg.tp.size()
         self.share_grad = False
         self.overlap = overlap
-        if permutation not in ("logical", "gather", "scatter", "both", "direct", "fused"):
+        if permutation not in ("logical", "gather", "scatter", "both", "direct", "fused", "fused_split"):
             raise ValueError(f"Unknown replica permutation mode: {permutation}")
         self.permutation = permutation
         layers = [m for m in model.modules() if isinstance(m, MoELayer)]
@@ -619,8 +668,14 @@ class ResidentExperts:
         if self.layout is None:
             return
         self.training = not forward_only
+        split = self.permutation == "fused_split"
+        if split and self.replica_stream is None:
+            cfg = self.blocks[0].layer.config
+            if cfg.activation_func != torch.nn.functional.silu or not cfg.gated_linear_unit or cfg.moe_apply_probs_on_input:
+                raise ValueError("Split replicas require SwiGLU with output weighting")
+            self.replica_stream = torch.cuda.Stream()
         for b in self.blocks:
-            b.layer.experts = b.ext
+            b.layer.experts = b.native if split else b.ext
             b.layer.token_dispatcher = b.dispatcher
             b.remaining = self.micro_count if self.training else 0
             for p in b.extra:
