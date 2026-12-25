@@ -434,6 +434,88 @@ def dispatcher_type():
     return ResidentDispatcher
 
 
+class LocalReplicaBucket(ReplicaGradBucket):
+    """The same weight receives one gradient from each of the two input partitions."""
+
+    def fc2_ready(self, grad):
+        block = self.blocks[0]
+        block.fc2_pending -= 1
+        if block.fc2_pending:
+            return grad
+        return super().fc2_ready(grad)
+
+
+def local_dispatcher_type(base):
+    class LocalDispatcher(base):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            if self.tp_size != 1 or self.config.moe_permute_fusion:
+                raise ValueError("Local replica dispatch requires ETP1 and non-fused Megatron chunk sorting")
+            self.local_rank = self.ep_group.rank()
+            self.self_chunk = (self.local_rank + 1) * self.num_local_experts - 1
+            # The normal EP exchange retains its self segment. Exclude this one chunk
+            # when gathering received rows, then insert its output in the inverse sort.
+            self.gather_order = [i for i in self.sort_input_by_local_experts.tolist() if i != self.self_chunk]
+            self.return_order = self.restore_output_by_local_experts.tolist()
+
+        def token_dispatch(self, permutated_local_input_tokens, permuted_probs):
+            x = permutated_local_input_tokens
+            block = self.block
+            if block.owner.training and x.requires_grad:
+                # The input gradient joins the remote path and the local view here.
+                x.register_hook(block.ready)
+            comm = block.owner.dispatch_stream
+            compute = torch.cuda.current_stream()
+            comm.wait_stream(compute)
+            with torch.cuda.stream(comm):
+                received, scores = super().token_dispatch(x, permuted_probs)
+                x.record_stream(comm)
+                permuted_probs.record_stream(comm)
+            # Megatron already synchronized the CPU split metadata before dispatch.
+            counts = self.num_global_tokens_per_local_expert
+            n = int(counts[self.local_rank, -1])
+            end = int(sum(self.input_splits[: self.local_rank + 1]))
+            block.fc2_pending = 1 + int(n > 0)
+            if n:
+                # Retain only these rows for backward rather than the full top-k buffer.
+                local_x = x.narrow(0, end - n, n).clone()
+                local_p = permuted_probs.narrow(0, end - n, n).clone()
+                self.local_output = block.replica_forward(local_x, local_p)
+            else:
+                self.local_output = x.new_empty((0, x.shape[-1]))
+            compute.wait_stream(comm)
+            received.record_stream(compute)
+            scores.record_stream(compute)
+            return received, scores
+
+        def dispatch_postprocess(self, global_input_tokens, global_probs):
+            counts = self.num_global_tokens_per_local_expert
+            sizes = counts.flatten().tolist()
+
+            def gather(tensor):
+                parts = tensor.split(sizes)
+                return torch.cat([parts[i] for i in self.gather_order], dim=0)
+
+            totals = self.tokens_per_expert
+            self.tokens_per_expert = None
+            totals[-1] -= sizes[self.self_chunk]
+            return gather(global_input_tokens), totals, gather(global_probs)
+
+        def combine_preprocess(self, hidden_states):
+            bucket = self.block.entry_bucket
+            if bucket is not None and self.block.owner.training and hidden_states.requires_grad:
+                hidden_states.register_hook(bucket.enter_previous)
+            sizes = self.num_global_tokens_per_local_expert.T.flatten().tolist()
+            sizes[self.return_order[self.self_chunk]] = 0
+            parts = hidden_states.split(sizes)
+            chunks = [parts[i] for i in self.return_order]
+            chunks[self.self_chunk] = self.local_output
+            self.local_output = None
+            return torch.cat(chunks, dim=0)
+
+    return LocalDispatcher
+
+
 class ResidentExperts:
     replica_stream = None
     interval = 10
@@ -455,6 +537,9 @@ class ResidentExperts:
         self.tp = pg.tp.size()
         self.share_grad = False
         self.overlap = overlap
+        self.local_replica = permutation == "fused_local"
+        if self.local_replica:
+            permutation = "fused"
         if permutation not in ("logical", "gather", "scatter", "both", "direct", "fused", "fused_split"):
             raise ValueError(f"Unknown replica permutation mode: {permutation}")
         self.permutation = permutation
@@ -489,6 +574,15 @@ class ResidentExperts:
         local = self.width + 1
         slots = list(range(pg.ep.rank() * local, (pg.ep.rank() + 1) * local))
         dispatcher = dispatcher_type()
+        if self.local_replica:
+            if (
+                cfg.activation_func != torch.nn.functional.silu
+                or not cfg.gated_linear_unit
+                or cfg.moe_apply_probs_on_input
+            ):
+                raise ValueError("Local replicas require SwiGLU with output weighting")
+            self.dispatch_stream = torch.cuda.Stream()
+            dispatcher = local_dispatcher_type(dispatcher)
         self.blocks = [Block(layer, pg, dispatcher(local, slots, physical, pg), self.width, self) for layer in layers]
         for first, second in zip(self.blocks, self.blocks[1:], strict=False):
             first.next = second
@@ -550,8 +644,9 @@ class ResidentExperts:
             buffers = [
                 [p.main_grad.new_zeros((bucket_layers, *p.shape)) for p in self.blocks[0].extra] for _ in range(2)
             ]
+            bucket_type = LocalReplicaBucket if self.local_replica else ReplicaGradBucket
             self.buckets = [
-                ReplicaGradBucket(
+                bucket_type(
                     self.blocks[i : i + bucket_layers],
                     buffers[(i // bucket_layers) % 2],
                     schedule,
@@ -671,7 +766,11 @@ class ResidentExperts:
         split = self.permutation == "fused_split"
         if split and self.replica_stream is None:
             cfg = self.blocks[0].layer.config
-            if cfg.activation_func != torch.nn.functional.silu or not cfg.gated_linear_unit or cfg.moe_apply_probs_on_input:
+            if (
+                cfg.activation_func != torch.nn.functional.silu
+                or not cfg.gated_linear_unit
+                or cfg.moe_apply_probs_on_input
+            ):
                 raise ValueError("Split replicas require SwiGLU with output weighting")
             self.replica_stream = torch.cuda.Stream()
         for b in self.blocks:
