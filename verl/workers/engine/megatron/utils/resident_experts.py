@@ -434,6 +434,35 @@ def dispatcher_type():
     return ResidentDispatcher
 
 
+def compact_dispatcher_type(base):
+    class CompactDispatcher(base):
+        def dispatch_preprocess(self, hidden_states, routing_map, probs):
+            from .replica_routes import DispatchRoutes, count_routes
+
+            self.block.begin_layer()
+            self.hidden_shape = hidden_states.shape
+            self.probs = probs
+            self.routing_map = routing_map
+            x = hidden_states.view(-1, self.hidden_shape[-1])
+            sources = self.block.slot_sources
+            counts = count_routes(routing_map, sources)
+            # Dropless MCore consumes column sums, and veRL's R3 patch uses the
+            # total number of set bits, including rows with repeated replay IDs.
+            self.tokens_per_expert = self.preprocess(counts.T)
+            self.tokens_per_expert = self._maybe_dtoh_and_synchronize("before_permutation_1", self.tokens_per_expert)
+            self.hidden_shape_before_permute = x.shape
+            replay = getattr(self.config, "moe_enable_routing_replay", False) or getattr(
+                self.config, "enable_routing_replay", False
+            )
+            if not (getattr(self, "_preprocess_patched", False) and replay):
+                self.num_out_tokens = int(counts.sum().item())
+            indices, scores = DispatchRoutes.apply(routing_map, probs, sources, counts, self.num_out_tokens)
+            self.reversed_local_input_permutation_mapping = indices
+            return x.index_select(0, indices), scores
+
+    return CompactDispatcher
+
+
 class LocalReplicaBucket(ReplicaGradBucket):
     """The same weight receives one gradient from each of the two input partitions."""
 
@@ -537,8 +566,9 @@ class ResidentExperts:
         self.tp = pg.tp.size()
         self.share_grad = False
         self.overlap = overlap
+        compact = permutation == "compact"
         self.local_replica = permutation == "fused_local"
-        if self.local_replica:
+        if self.local_replica or compact:
             permutation = "fused"
         if permutation not in ("logical", "gather", "scatter", "both", "direct", "fused", "fused_split"):
             raise ValueError(f"Unknown replica permutation mode: {permutation}")
@@ -561,9 +591,7 @@ class ResidentExperts:
             or len(layers) != cfg.num_layers
             or cfg.moe_router_padding_for_quantization
         ):
-            raise ValueError(
-                "HCC requires single-node dropless grouped experts, EP=world, ETP=1, fused wgrad and synchronous DDP"
-            )
+            raise ValueError("HCC requires dropless grouped experts, EP=world, ETP=1, fused wgrad and synchronous DDP")
         self.device_module = get_torch_device()
         self.group = dist.new_group(dist.get_process_group_ranks(pg.ep), backend=get_nccl_backend())
         self.stream = self.device_module.Stream()
@@ -574,6 +602,8 @@ class ResidentExperts:
         local = self.width + 1
         slots = list(range(pg.ep.rank() * local, (pg.ep.rank() + 1) * local))
         dispatcher = dispatcher_type()
+        if compact:
+            dispatcher = compact_dispatcher_type(dispatcher)
         if self.local_replica:
             if (
                 cfg.activation_func != torch.nn.functional.silu

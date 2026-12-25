@@ -77,3 +77,108 @@ class FusedRoutes(torch.autograd.Function):
     def backward(ctx, grad_mask, grad_scores):
         (dest,) = ctx.saved_tensors
         return None, grad_scores.index_select(1, dest), None, None
+
+
+@triton.jit
+def _route_tiles(
+    mask,
+    probs,
+    sources,
+    counts,
+    offsets,
+    indices,
+    scores,
+    logical_indices,
+    rows,
+    slots: tl.constexpr,
+    experts: tl.constexpr,
+    sm0,
+    sm1,
+    sp0,
+    sp1,
+    WRITE: tl.constexpr,
+    B: tl.constexpr,
+    E: tl.constexpr,
+):
+    tile = tl.program_id(0)
+    t = tile * B + tl.arange(0, B)
+    slot = tl.program_id(1) * E + tl.arange(0, E)
+    column = tl.load(sources + slot, slot < slots, other=-1)
+    valid = (column[None, :] >= 0) & (t[:, None] < rows)
+    logical = tl.maximum(column, 0)
+    hit = tl.load(mask + t[:, None] * sm0 + logical[None, :] * sm1, valid, other=0).to(tl.int32)
+    block = slot * tl.num_programs(0) + tile
+    if WRITE:
+        end = tl.load(offsets + block, slot < slots, other=0)
+        # Increasing row order in each physical expert matches stable native permute.
+        pos = end[None, :] - tl.sum(hit, 0)[None, :] + tl.cumsum(hit, 0) - 1
+        selected = hit != 0
+        val = tl.load(probs + t[:, None] * sp0 + logical[None, :] * sp1, selected, other=0)
+        tl.store(indices + pos, t[:, None], selected)
+        tl.store(scores + pos, val, selected)
+        tl.store(logical_indices + pos, t[:, None] * experts + logical[None, :], selected)
+    else:
+        tl.store(counts + block, tl.sum(hit, 0), slot < slots)
+
+
+def count_routes(mask, sources):
+    """Count selected rows per physical expert and token tile for Megatron's split metadata."""
+    rows, experts = mask.shape
+    slots = sources.numel()
+    tiles = triton.cdiv(rows, 128)
+    counts = mask.new_empty((slots, tiles), dtype=torch.int32)
+    _route_tiles[(tiles, triton.cdiv(slots, 16))](
+        mask, None, sources, counts, None, None, None, None, rows, slots, experts, *mask.stride(), 0, 0, False, 128, 16
+    )
+    return counts
+
+
+@triton.jit
+def _restore_scores(grad, logical, out, n, stride, B: tl.constexpr):
+    i = tl.program_id(0) * B + tl.arange(0, B)
+    dest = tl.load(logical + i, i < n, other=0)
+    values = tl.load(grad + i * stride, i < n, other=0)
+    tl.store(out + dest, values, i < n)
+
+
+class DispatchRoutes(torch.autograd.Function):
+    """Emit native permutation indices and selected scores without dense physical matrices."""
+
+    @staticmethod
+    def forward(ctx, mask, probs, sources, counts, size):
+        rows, experts = mask.shape
+        slots, tiles = counts.shape
+        offsets = counts.flatten().cumsum(0, dtype=torch.int32)
+        indices = probs.new_empty(size, dtype=torch.long)
+        logical = probs.new_empty(size, dtype=torch.int32)
+        scores = probs.new_empty(size)
+        _route_tiles[(tiles, triton.cdiv(slots, 16))](
+            mask,
+            probs,
+            sources,
+            counts,
+            offsets,
+            indices,
+            scores,
+            logical,
+            rows,
+            slots,
+            experts,
+            *mask.stride(),
+            *probs.stride(),
+            True,
+            128,
+            16,
+        )
+        ctx.save_for_backward(logical)
+        ctx.shape = probs.shape
+        return indices, scores
+
+    @staticmethod
+    def backward(ctx, grad_ids, grad_scores):
+        (logical,) = ctx.saved_tensors
+        grad = grad_scores.new_zeros(ctx.shape)
+        n = logical.numel()
+        if n:
+            _restore_scores[(triton.cdiv(n, 256),)](grad_scores, logical, grad, n, grad_scores.stride(0), 256)
+        return None, grad, None, None, None
