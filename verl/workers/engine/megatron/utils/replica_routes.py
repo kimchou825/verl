@@ -15,6 +15,7 @@
 """Prepare physical expert columns in the layout used by Megatron's token permutation."""
 
 import torch
+import torch.distributed as dist
 import triton
 import triton.language as tl
 
@@ -209,7 +210,9 @@ def _local_quotas(old, owner, ids, new, S: tl.constexpr, E: tl.constexpr, N: tl.
 
 
 @triton.jit
-def _refill_budget(old, owner, ids, budget, S: tl.constexpr, E: tl.constexpr, N: tl.constexpr):
+def _refill_budget(
+    old, owner, ids, budget, S: tl.constexpr, E: tl.constexpr, N: tl.constexpr
+):
     # One CTA per receiver rank. Padding slot width to N simplifies the two reductions.
     dst = tl.program_id(0)
     r = tl.arange(0, N)
@@ -237,7 +240,9 @@ def _refill_budget(old, owner, ids, budget, S: tl.constexpr, E: tl.constexpr, N:
 
 
 @triton.jit
-def _paired_refill(old, owner, ids, budget, new, S: tl.constexpr, E: tl.constexpr, N: tl.constexpr):
+def _paired_refill(
+    old, owner, ids, budget, new, S: tl.constexpr, E: tl.constexpr, N: tl.constexpr
+):
     src = tl.program_id(0)
     slot = tl.program_id(1)
     expert = tl.load(ids + slot)
@@ -251,7 +256,9 @@ def _paired_refill(old, owner, ids, budget, new, S: tl.constexpr, E: tl.constexp
     demand = tl.sum(tl.where(ranks == src, outbound, 0), 0)
     inbound = tl.where(same, 0, outbound)
     ends = tl.cumsum(inbound, 0)
-    overlap = tl.maximum(0, tl.minimum(ends, prior + demand) - tl.maximum(ends - inbound, prior))
+    overlap = tl.maximum(
+        0, tl.minimum(ends, prior + demand) - tl.maximum(ends - inbound, prior)
+    )
     matched = tl.sum(overlap, 0)
     local = tl.sum(tl.where(targets == slot, overlap, 0), 0)
 
@@ -259,14 +266,21 @@ def _paired_refill(old, owner, ids, budget, new, S: tl.constexpr, E: tl.constexp
     settled = tl.sum(inbound, 0)
     lo = tl.maximum(0, prior - settled)
     hi = tl.maximum(0, prior + demand - settled)
-    allowance = tl.load(budget + targets, same & (targets // (S // N) == ranks), other=0)
+    allowance = tl.load(
+        budget + targets, same & (targets // (S // N) == ranks), other=0
+    )
     total = tl.sum(allowance, 0)
     offset = tl.sum(tl.where(targets < slot, allowance, 0), 0)
     size = tl.sum(tl.where(targets == slot, allowance, 0), 0)
     take = tl.maximum(0, tl.minimum(hi, offset + size) - tl.maximum(lo, offset))
     give = tl.minimum(hi, total) - tl.minimum(lo, total)
     original = tl.load(owner + src * E + expert)
-    result = tl.load(old + src * S + slot) + local + take - tl.where(slot == original, matched + give, 0)
+    result = (
+        tl.load(old + src * S + slot)
+        + local
+        + take
+        - tl.where(slot == original, matched + give, 0)
+    )
     tl.store(new + src * S + slot, result)
 
 
@@ -377,3 +391,66 @@ class LocalRoutes(DispatchRoutes):
         ctx.save_for_backward(logical)
         ctx.shape = probs.shape
         return indices, scores
+
+
+@triton.jit
+def _mark_peer_tokens(indices, peer_ends, first, keys, n, rows, EP: tl.constexpr, B: tl.constexpr):
+    # A physical expert sort also sorts by peer. Inclusive comparison skips
+    # empty peers whose cumulative end is the same as the preceding peer's.
+    i = tl.program_id(0) * B + tl.arange(0, B)
+    valid = i < n
+    ends = tl.load(peer_ends + tl.arange(0, EP))
+    dst = tl.sum((i[:, None] >= ends[None, :]).to(tl.int32), axis=1)
+    token = tl.load(indices + i, valid, other=0).to(tl.int32)
+    key = dst * rows + token
+    tl.store(keys + i, key, valid)
+    tl.atomic_min(first + key, i, mask=valid, sem="relaxed")
+
+
+@triton.jit
+def _emit_peer_tokens(first, keys, prefix, recv_start, packed, inverse, n, rows, B: tl.constexpr):
+    i = tl.program_id(0) * B + tl.arange(0, B)
+    valid = i < n
+    key = tl.load(keys + i, valid, other=0)
+    peer = key // rows
+    row = tl.load(prefix + key) - 1
+    first_hit = tl.load(first + key)
+    # A single writer emits each unique (destination, source token) row.
+    tl.store(packed + row, key % rows, valid & (i == first_hit))
+    peer_base = tl.load(prefix + peer * rows - 1, peer > 0, other=0)
+    start = tl.load(recv_start + peer)
+    tl.store(inverse + i, row - peer_base + start, valid)
+
+
+def coalesce_dispatch(x, indices, scores, input_splits, group):
+    """Compress X and attach each original route's receive offset to its probability."""
+    ep = group.size()
+    rows, n = x.shape[0], indices.numel()
+    ends = input_splits.cumsum(0, dtype=torch.int32)
+    first = indices.new_full((ep * rows,), n, dtype=torch.int32)
+    keys = indices.new_empty(n, dtype=torch.int32)
+    grid = (triton.cdiv(n, 256),)
+    _mark_peer_tokens[grid](indices, ends, first, keys, n, rows, ep, 256)
+    prefix = (first < n).cumsum(0, dtype=torch.int32)
+    cumulative = prefix.view(ep, rows)[:, -1]
+    unique = torch.diff(cumulative, prepend=cumulative.new_zeros(1))
+    counts = unique.new_empty((ep, ep))
+    dist.all_gather_into_tensor(counts, unique.unsqueeze(0), group=group)
+
+    # A2A concatenates received rows in source rank order. Transfer only the
+    # small count matrix to the CPU, while preparing the data on the GPU.
+    host = counts.to("cpu", non_blocking=True)
+    copied = torch.cuda.current_stream().record_event()
+    recv_start = counts[: group.rank()].sum(0, dtype=torch.int32)
+    packed = indices.new_empty(n)
+    inverse = indices.new_empty(n, dtype=torch.int32)
+    _emit_peer_tokens[grid](first, keys, prefix, recv_start, packed, inverse, n, rows, 256)
+    # Carry the int32 as raw bits alongside the score. Only scores receive
+    # gradients. BF16 uses two extra lanes, FP32 uses one.
+    bits = inverse.view(scores.dtype).view(n, 4 // scores.element_size())
+    metadata = torch.cat((scores[:, None], bits), dim=1)
+    copied.synchronize()
+    matrix = host.numpy()
+    send = matrix[group.rank()].astype("int64")
+    recv = matrix[:, group.rank()].astype("int64")
+    return x.index_select(0, packed[: int(send.sum())]), metadata, send, recv

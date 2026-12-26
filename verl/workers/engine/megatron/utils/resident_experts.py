@@ -605,7 +605,11 @@ def compact_dispatcher_type(base):
 
 
 def affinity_dispatcher_type(base):
+    from megatron.core.transformer.moe.token_dispatcher import all_to_all
+
     class AffinityDispatcher(base):
+        x_send = x_recv = None
+
         def dispatch_preprocess(self, hidden_states, routing_map, probs):
             from .replica_routes import LocalRoutes, count_routes, local_quotas
 
@@ -623,7 +627,8 @@ def affinity_dispatcher_type(base):
             new = local_quotas(old, owner, ids, self.block.owner.refill)
             rank = self.ep_group.rank()
             sizes = new[rank]
-            self.input_splits = sizes.view(self.ep_size, self.num_local_experts).sum(1)
+            send = sizes.view(self.ep_size, self.num_local_experts).sum(1)
+            self.input_splits = send
             here = new.view(self.ep_size, self.ep_size, self.num_local_experts)[:, rank, :].contiguous()
             self.num_global_tokens_per_local_expert = here.long()
             self.output_splits = here.sum(1)
@@ -635,7 +640,49 @@ def affinity_dispatcher_type(base):
                 routing_map, probs, (ids, owner[rank], sizes), counts, self.num_out_tokens
             )
             self.reversed_local_input_permutation_mapping = indices
+            if self.block.owner.coalesce:
+                from .replica_routes import coalesce_dispatch
+
+                packed, metadata, self.x_send, self.x_recv = coalesce_dispatch(x, indices, scores, send, self.ep_group)
+                self.x_bytes = x.shape[1] * x.element_size()
+                self.meta_bytes = metadata.shape[1] * metadata.element_size()
+                return packed, metadata
+            self.x_send = self.x_recv = None
             return x.index_select(0, indices), scores
+
+        def token_dispatch(self, permutated_local_input_tokens, permuted_probs):
+            if self.x_send is None:
+                return super().token_dispatch(permutated_local_input_tokens, permuted_probs)
+            self.tokens_per_expert = self._maybe_dtoh_and_synchronize("before_ep_alltoall", self.tokens_per_expert)
+            x = all_to_all(
+                self.ep_group,
+                permutated_local_input_tokens,
+                self.x_recv,
+                self.x_send,
+                use_nccl_stream=self.use_nccl_stream,
+            )
+            # Metadata, expert outputs and their gradients retain the original route splits.
+            metadata = all_to_all(
+                self.ep_group,
+                permuted_probs,
+                self.output_splits,
+                self.input_splits,
+                use_nccl_stream=self.use_nccl_stream,
+            )
+            return x, metadata
+
+        def dispatch_postprocess(self, global_input_tokens, global_probs):
+            if self.x_send is None:
+                return super().dispatch_postprocess(global_input_tokens, global_probs)
+            # Sort small receive indices in the native expert order, then gather
+            # once. The gather backward sums dX per peer before the reverse A2A.
+            row = global_probs[:, 1:].detach().clone(memory_format=torch.contiguous_format).view(torch.int32)
+            order, counts, scores = super().dispatch_postprocess(row, global_probs[:, 0].contiguous())
+            x = global_input_tokens.index_select(0, order.reshape(-1).long())
+            # The parent saw integer indices, so the gradient hook belongs here.
+            if self.block.owner.training and x.requires_grad:
+                x.register_hook(self.block.ready)
+            return x, counts, scores
 
     return AffinityDispatcher
 
@@ -747,8 +794,9 @@ class ResidentExperts:
             "compact_dynamic_refresh4": 4,
             "compact_dynamic_refresh8": 8,
         }.get(permutation, 1)
+        self.coalesce = permutation == "compact_coalesce"
         self.refill = permutation == "compact_refill"
-        self.dynamic_copies = self.refill or permutation == "compact_dynamic" or refresh_layers > 1
+        self.dynamic_copies = self.coalesce or self.refill or permutation == "compact_dynamic" or refresh_layers > 1
         self.topology_aware = self.dynamic_copies or permutation == "compact_topology"
         self.affinity = self.topology_aware or permutation == "compact_affinity"
         self.retain_placement = self.affinity or permutation == "compact_retained"
