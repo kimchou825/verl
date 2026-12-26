@@ -169,6 +169,63 @@ class ReplicaLinear(torch.autograd.Function):
         return dx, None
 
 
+class ReplicaRefreshBuffer:
+    """Receive staging area reused after the compute stream has copied out its weights."""
+
+    def __init__(self, params, capacity):
+        self.weights = [p.new_empty((capacity, *p.shape)) for p in params]
+        self.released = None
+
+
+class ReplicaRefreshBucket:
+    """Prefetch adjacent layers in peer-major, then layer-major, order."""
+
+    def __init__(self, blocks, buffer):
+        self.blocks = blocks
+        self.owner = blocks[0].owner
+        self.buffer = buffer
+        self.next = None
+        blocks[0].refresh_bucket = self
+
+    def configure(self):
+        self.send = np.sum([b.send for b in self.blocks], axis=0).tolist()
+        self.recv = np.sum([b.recv for b in self.blocks], axis=0).tolist()
+        self.any_active = any(b.any_active for b in self.blocks)
+        outgoing = []
+        incoming = []
+        for layer, block in enumerate(self.blocks):
+            for peer, index in zip(np.flatnonzero(block.send), block.src, strict=True):
+                outgoing.append((peer, layer, index))
+            if block.active_rows:
+                incoming.append((block.recv.index(1), layer))
+        outgoing.sort()
+        incoming.sort()
+        self.sources = [[self.blocks[layer].params[proj][index] for _, layer, index in outgoing] for proj in range(2)]
+        self.targets = [[self.blocks[layer].extra[proj] for _, layer in incoming] for proj in range(2)]
+
+    @torch.no_grad()
+    def refresh(self):
+        stream = self.owner.device_module.current_stream()
+        if self.buffer.released is not None:
+            stream.wait_event(self.buffer.released)
+            self.buffer.released = None
+        if self.any_active:
+            for buf, params in zip(self.buffer.weights, self.sources, strict=True):
+                packed = torch.stack(params) if params else buf.new_empty((0, *buf.shape[1:]))
+                received = buf[: sum(self.recv)]
+                dist.all_to_all_single(received, packed, self.recv, self.send, group=self.owner.group)
+        self.blocks[0].pending = stream.record_event()
+
+    @torch.no_grad()
+    def consume(self):
+        # Backward reads the persistent Parameters after these two banks have
+        # already been reused. Keep their storage and main_grad views intact.
+        for buf, params in zip(self.buffer.weights, self.targets, strict=True):
+            if params:
+                torch._foreach_copy_(params, buf[: len(params)].unbind())
+        self.buffer.released = self.owner.device_module.current_stream().record_event()
+
+
 class ReplicaGradBucket:
     """One group of adjacent layers sharing a pair of peer-ordered send tensors."""
 
@@ -316,6 +373,7 @@ class Block:
             self.extra.append(extra)
         self.current = controller.identity
         self.pending = None
+        self.refresh_bucket = None
         self.next = None
         self.bucket = None
         self.entry_bucket = None
@@ -391,7 +449,12 @@ class Block:
         if self.pending is not None:
             self.owner.device_module.current_stream().wait_event(self.pending)
             self.pending = None
-            if self.next is not None and self.owner.overlap:
+            if self.refresh_bucket is not None:
+                self.refresh_bucket.consume()
+                if self.refresh_bucket.next is not None:
+                    with self.owner.device_module.stream(self.owner.stream):
+                        self.refresh_bucket.next.refresh()
+            elif self.next is not None and self.owner.overlap:
                 with self.owner.device_module.stream(self.owner.stream):
                     self.next.refresh()
 
@@ -680,7 +743,11 @@ class ResidentExperts:
         self.tp = pg.tp.size()
         self.share_grad = False
         self.overlap = overlap
-        self.dynamic_copies = permutation == "compact_dynamic"
+        refresh_layers = {
+            "compact_dynamic_refresh4": 4,
+            "compact_dynamic_refresh8": 8,
+        }.get(permutation, 1)
+        self.dynamic_copies = permutation == "compact_dynamic" or refresh_layers > 1
         self.topology_aware = self.dynamic_copies or permutation == "compact_topology"
         self.affinity = self.topology_aware or permutation == "compact_affinity"
         self.retain_placement = self.affinity or permutation == "compact_retained"
@@ -755,6 +822,9 @@ class ResidentExperts:
             (len(layers), cfg.num_moe_experts), dtype=torch.long, device=layers[0].experts.linear_fc1.weight0.device
         )
         self.reset()
+        self.refresh_layers = 1
+        self.refresh_buckets = ()
+        self.set_refresh_layers(refresh_layers)
         finalize = cfg.finalize_model_grads_func
 
         def finish(*args, **kwargs):
@@ -776,6 +846,32 @@ class ResidentExperts:
             return finalize(*args, **kwargs)
 
         cfg.finalize_model_grads_func = finish
+
+    def set_refresh_layers(self, layers):
+        """Prefetch the next group as the current group starts, once per model update."""
+        if layers == self.refresh_layers:
+            return
+        if layers not in (1, 4, 8) or (layers > 1 and not self.overlap):
+            raise ValueError("Grouped refresh requires hcc_overlap and 4 or 8 layers")
+        if self.training or self.inflight is not None or self.deferred is not None:
+            raise ValueError("Change refresh grouping only between training steps")
+        for block in self.blocks:
+            block.refresh_bucket = None
+            block.pending = None
+        self.refresh_buckets = ()
+        self.refresh_layers = layers
+        if layers == 1:
+            return
+        banks = [ReplicaRefreshBuffer(self.blocks[0].extra, layers) for _ in range(2)]
+        self.refresh_buckets = [
+            ReplicaRefreshBucket(self.blocks[i : i + layers], banks[(i // layers) % 2])
+            for i in range(0, len(self.blocks), layers)
+        ]
+        for current, following in zip(self.refresh_buckets, self.refresh_buckets[1:], strict=False):
+            current.next = following
+        if self.layout is not None:
+            for bucket in self.refresh_buckets:
+                bucket.configure()
 
     def share_replica_gradients(self, bucket_layers=1, schedule="ready"):
         """Reuse FC1/FC2 replica gradients across layers, merging after each microbatch."""
@@ -973,6 +1069,8 @@ class ResidentExperts:
             self.blocks[i].configure(proposed[i])
         for bucket in self.buckets:
             bucket.configure()
+        for bucket in self.refresh_buckets:
+            bucket.configure()
 
     @torch.no_grad()
     def place(self, proposed):
@@ -983,6 +1081,8 @@ class ResidentExperts:
             self.stats["moved"] += b.migrate(row[:, :-1])
             b.configure(row)
         for bucket in self.buckets:
+            bucket.configure()
+        for bucket in self.refresh_buckets:
             bucket.configure()
 
     def __call__(self, data, forward_only):
@@ -1012,7 +1112,8 @@ class ResidentExperts:
         if self.overlap:
             self.stream.wait_stream(self.device_module.current_stream())
             with self.device_module.stream(self.stream):
-                self.blocks[0].refresh()
+                first = self.refresh_buckets[0] if self.refresh_buckets else self.blocks[0]
+                first.refresh()
         else:
             for b in self.blocks:
                 b.refresh()
