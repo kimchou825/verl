@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Persistent expert placement for single-node R3 training with EP=world and expert TP=1."""
+"""Persistent expert placement for R3 training with EP=world and expert TP=1."""
 
 import copy
 
@@ -656,7 +656,8 @@ class ResidentExperts:
         self.tp = pg.tp.size()
         self.share_grad = False
         self.overlap = overlap
-        self.affinity = permutation == "compact_affinity"
+        self.topology_aware = permutation == "compact_topology"
+        self.affinity = self.topology_aware or permutation == "compact_affinity"
         self.retain_placement = self.affinity or permutation == "compact_retained"
         compact = permutation == "compact" or self.retain_placement
         self.local_replica = permutation == "fused_local"
@@ -860,14 +861,34 @@ class ResidentExperts:
                 self.history.scatter_add_(1, ids, torch.ones_like(ids))
         if self.step != 1 and self.step % self.interval:
             return
-        dist.all_reduce(self.history, group=self.ep)
+        if self.topology_aware:
+            gathered = self.history.new_empty((self.size * len(self.blocks), self.history.shape[1]))
+            dist.all_gather_into_tensor(gathered, self.history, group=self.ep)
+        else:
+            dist.all_reduce(self.history, group=self.ep)
         layout = torch.empty(
             (len(self.blocks), self.size, self.width + 1), device=self.history.device, dtype=torch.long
         )
         if self.ep.rank() == 0:
-            loads = window_loads(self.history, self.tp, self.window_steps)
-            planner = plan_retained if self.retain_placement else solve
-            layout.copy_(torch.from_numpy(planner(loads, self.size, self.layout)))
+            if self.topology_aware:
+                from .topology_placement import place_by_host
+
+                # TP peers observe the same logical routes. Attribute equal shares
+                # within a pair to preserve each host's total source demand.
+                raw = gathered.view(self.size, *self.history.shape).cpu().numpy()
+                source = raw.transpose(1, 0, 2) / (self.tp * self.window_steps)
+                loads = (raw.sum(axis=0) / (self.tp * self.window_steps)).tolist()
+                candidate = plan_retained(loads, self.size, self.layout)
+                params = self.blocks[0].extra
+                elements = sum(p.numel() for p in params)
+                row_bytes = 4 * self.blocks[0].layer.config.hidden_size * params[0].element_size() + 4
+                horizon = self.interval - 1 if self.step == 1 else self.interval
+                chosen = place_by_host(source, candidate, self.layout, elements, row_bytes, horizon)
+            else:
+                loads = window_loads(self.history, self.tp, self.window_steps)
+                planner = plan_retained if self.retain_placement else solve
+                chosen = planner(loads, self.size, self.layout)
+            layout.copy_(torch.from_numpy(chosen))
         dist.broadcast(layout, group_src=0, group=self.ep)
         self.history.zero_()
         self.stats["scheduled"] = True
