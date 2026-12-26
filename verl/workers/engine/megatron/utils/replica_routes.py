@@ -182,3 +182,129 @@ class DispatchRoutes(torch.autograd.Function):
         if n:
             _restore_scores[(triton.cdiv(n, 256),)](grad_scores, logical, grad, n, grad_scores.stride(0), 256)
         return None, grad, None, None, None
+
+
+@triton.jit
+def _local_quotas(old, owner, ids, new, S: tl.constexpr, E: tl.constexpr, N: tl.constexpr):
+    """Match the kth remote row in one direction with the kth in the opposite direction."""
+    src = tl.program_id(0)
+    slot = tl.program_id(1)
+    expert = tl.load(ids + slot)
+    ranks = tl.arange(0, N)
+    targets = tl.load(owner + ranks * E + expert)
+    rows = tl.load(old + ranks * S + targets)
+    remote = (targets // (S // 2)) != (ranks // (N // 2))
+    outbound = tl.where(remote, rows, 0)
+    same = ranks // (N // 2) == src // (N // 2)
+    prior = tl.sum(tl.where(same & (ranks < src), outbound, 0), 0)
+    demand = tl.sum(tl.where(ranks == src, outbound, 0), 0)
+    inbound = tl.where(same, 0, outbound)
+    ends = tl.cumsum(inbound, 0)
+    overlap = tl.maximum(0, tl.minimum(ends, prior + demand) - tl.maximum(ends - inbound, prior))
+    matched = tl.sum(overlap, 0)
+    local = tl.sum(tl.where(targets == slot, overlap, 0), 0)
+    original = tl.load(owner + src * E + expert)
+    result = tl.load(old + src * S + slot) + local - tl.where(slot == original, matched, 0)
+    tl.store(new + src * S + slot, result)
+
+
+def local_quotas(old, owner, ids):
+    n, slots = old.shape
+    result = torch.empty_like(old)
+    _local_quotas[(n, slots)](old, owner, ids, result, slots, owner.shape[1], n, num_warps=1)
+    return result
+
+
+@triton.jit
+def _quota_offsets(sizes, ids, bounds, S: tl.constexpr, BLOCK: tl.constexpr):
+    slot = tl.program_id(0)
+    expert = tl.load(ids + slot)
+    k = tl.arange(0, BLOCK)
+    group = tl.load(ids + k, k < slot, other=-1)
+    length = tl.load(sizes + k, k < slot, other=0)
+    # First logical row assigned to this copy, and its physical output offset.
+    start = tl.sum(tl.where(group == expert, length, 0), 0)
+    tl.store(bounds + slot, start)
+    tl.store(bounds + S + slot, tl.sum(length, 0) - start)
+
+
+@triton.jit
+def _local_routes(
+    mask,
+    probs,
+    ids,
+    owner,
+    ends,
+    sizes,
+    bounds,
+    indices,
+    scores,
+    logical_indices,
+    rows,
+    slots: tl.constexpr,
+    experts: tl.constexpr,
+    sm0,
+    sm1,
+    sp0,
+    sp1,
+    B: tl.constexpr,
+    E: tl.constexpr,
+):
+    tile = tl.program_id(0)
+    t = tile * B + tl.arange(0, B)
+    slot = tl.program_id(1) * E + tl.arange(0, E)
+    valid_slot = slot < slots
+    length = tl.load(sizes + slot, valid_slot, other=0)
+    column = tl.load(ids + slot, valid_slot, other=0)
+    original = tl.load(owner + column)
+    base = original * tl.num_programs(0)
+    begin = tl.load(ends + base + tile - 1, tile > 0, other=0)
+    start = tl.load(bounds + slot, valid_slot, other=0)
+    shift = tl.load(bounds + slots + slot, valid_slot, other=0)
+    valid = (length[None, :] > 0) & (t[:, None] < rows)
+    hit = tl.load(mask + t[:, None] * sm0 + column[None, :] * sm1, valid, other=0).to(tl.int32)
+    row = begin[None, :] + tl.cumsum(hit, 0) - 1
+    take = (hit != 0) & (row >= start[None, :]) & (row < start[None, :] + length[None, :])
+    pos = row + shift[None, :]
+    val = tl.load(probs + t[:, None] * sp0 + column[None, :] * sp1, take, other=0)
+    tl.store(indices + pos, t[:, None], take)
+    tl.store(scores + pos, val, take)
+    tl.store(logical_indices + pos, t[:, None] * experts + column[None, :], take)
+
+
+class LocalRoutes(DispatchRoutes):
+    """Keep physical quotas while emitting each logical assignment exactly once."""
+
+    @staticmethod
+    def forward(ctx, mask, probs, placement, counts, size):
+        ids, owner, sizes = placement
+        slots, tiles = counts.shape
+        rows, experts = mask.shape
+        bounds = sizes.new_empty(2 * slots)
+        _quota_offsets[(slots,)](sizes, ids, bounds, slots, triton.next_power_of_2(slots))
+        ends = counts.cumsum(1, dtype=torch.int32)
+        indices = probs.new_empty(size, dtype=torch.long)
+        logical = probs.new_empty(size, dtype=torch.int32)
+        scores = probs.new_empty(size)
+        _local_routes[(tiles, triton.cdiv(slots, 16))](
+            mask,
+            probs,
+            ids,
+            owner,
+            ends,
+            sizes,
+            bounds,
+            indices,
+            scores,
+            logical,
+            rows,
+            slots,
+            experts,
+            *mask.stride(),
+            *probs.stride(),
+            128,
+            16,
+        )
+        ctx.save_for_backward(logical)
+        ctx.shape = probs.shape
+        return indices, scores

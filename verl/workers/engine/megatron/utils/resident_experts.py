@@ -351,6 +351,10 @@ class Block:
         self.src, self.send, self.recv, _ = transfers(self.current, layout[:, -1:], self.group.rank())
         dest = destinations(layout, self.group.rank())
         self.dest = torch.tensor(dest, device=self.extra[0].device)
+        if self.owner.affinity:
+            ids = np.ascontiguousarray(layout.ravel(), dtype=np.int32)
+            owner = np.array([destinations(layout, r) for r in range(len(layout))], dtype=np.int32)
+            self.affinity_map = tuple(torch.as_tensor(a, device=self.dest.device) for a in (ids, owner))
         if self.owner.permutation in ("fused", "fused_split"):
             logical = np.full(layout.size, -1, dtype=np.int32)
             logical[dest] = np.arange(len(dest))
@@ -513,6 +517,42 @@ def compact_dispatcher_type(base):
     return CompactDispatcher
 
 
+def affinity_dispatcher_type(base):
+    class AffinityDispatcher(base):
+        def dispatch_preprocess(self, hidden_states, routing_map, probs):
+            from .replica_routes import LocalRoutes, count_routes, local_quotas
+
+            self.block.begin_layer()
+            self.hidden_shape = hidden_states.shape
+            self.probs, self.routing_map = probs, routing_map
+            x = hidden_states.view(-1, self.hidden_shape[-1])
+            self.hidden_shape_before_permute = x.shape
+            counts = count_routes(routing_map, self.block.slot_sources)
+            local = counts.sum(1, dtype=torch.int32)
+            old = local.new_empty((self.ep_size, self.num_experts))
+            # Replace the normal dispatch metadata gather; no second collective.
+            dist.all_gather_into_tensor(old, local.unsqueeze(0), group=self.ep_group)
+            ids, owner = self.block.affinity_map
+            new = local_quotas(old, owner, ids)
+            rank = self.ep_group.rank()
+            sizes = new[rank]
+            self.input_splits = sizes.view(self.ep_size, self.num_local_experts).sum(1)
+            here = new.view(self.ep_size, self.ep_size, self.num_local_experts)[:, rank, :].contiguous()
+            self.num_global_tokens_per_local_expert = here.long()
+            self.output_splits = here.sum(1)
+            self.output_splits_tp = self.output_splits.sum().view(1)
+            self.num_out_tokens = int(local.sum().item())
+            self._maybe_update_cuda_sync_point("before_ep_alltoall")
+            self.tokens_per_expert = self._maybe_dtoh_and_synchronize("before_permutation_1", here.sum(0))
+            indices, scores = LocalRoutes.apply(
+                routing_map, probs, (ids, owner[rank], sizes), counts, self.num_out_tokens
+            )
+            self.reversed_local_input_permutation_mapping = indices
+            return x.index_select(0, indices), scores
+
+    return AffinityDispatcher
+
+
 class LocalReplicaBucket(ReplicaGradBucket):
     """The same weight receives one gradient from each of the two input partitions."""
 
@@ -616,7 +656,8 @@ class ResidentExperts:
         self.tp = pg.tp.size()
         self.share_grad = False
         self.overlap = overlap
-        self.retain_placement = permutation == "compact_retained"
+        self.affinity = permutation == "compact_affinity"
+        self.retain_placement = self.affinity or permutation == "compact_retained"
         compact = permutation == "compact" or self.retain_placement
         self.local_replica = permutation == "fused_local"
         if self.local_replica or compact:
@@ -653,7 +694,11 @@ class ResidentExperts:
         local = self.width + 1
         slots = list(range(pg.ep.rank() * local, (pg.ep.rank() + 1) * local))
         dispatcher = dispatcher_type()
-        if compact:
+        if self.affinity:
+            if self.size != 16 or cfg.moe_permute_fusion:
+                raise ValueError("Two-node affinity requires contiguous 8+8 EP ranks and non-fused chunk sorting")
+            dispatcher = affinity_dispatcher_type(dispatcher)
+        elif compact:
             dispatcher = compact_dispatcher_type(dispatcher)
         if self.local_replica:
             if (
