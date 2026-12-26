@@ -150,3 +150,66 @@ def place_by_host(source, candidate, previous, expert_elements, row_bytes, horiz
             best[take] = layout[take]
             best_cost[take] = cost[take]
     return best
+
+
+def _copy_rows(copies, sources):
+    """Apply the local-first, rank-modulo fallback to one logical expert per candidate."""
+    ranks = np.arange(copies.shape[-1])
+    owners = np.argsort(~copies, axis=-1, kind="stable")
+    pos = ranks % copies.sum(axis=-1, keepdims=True)
+    dest = np.where(copies, ranks, np.take_along_axis(owners, pos, axis=-1))
+    rows = np.zeros_like(sources)
+    layer, slot = np.ogrid[: copies.shape[0], : copies.shape[1]]
+    np.add.at(rows, (layer[:, :, None], slot[:, :, None], dest), sources)
+    return rows
+
+
+def select_replica_count(full, source, expert_elements, row_bytes):
+    """Prune a replica only when lower maintenance outweighs load and routing costs."""
+    layers, ranks, width = full.shape
+    half = ranks // 2
+    expert = full[:, :, -1]
+    row = np.arange(layers)[:, None]
+    rank = np.arange(ranks)
+    primary = full[:, :, :-1]
+    primary_rank = np.argsort(primary.reshape(layers, -1), axis=1) // (width - 1)
+    remote = primary_rank[row, expert] // half != rank // half
+    maintenance = 6 * expert_elements * np.where(remote, 1.0, 1.0 / 8) / _ROUTE_BPS
+    all_copies = np.zeros_like(source, dtype=bool)
+    all_copies[row[:, :, None], rank[None, :, None], full] = True
+    weights = source.sum(1)
+    load = np.take_along_axis(weights, primary.reshape(layers, -1), axis=1).reshape(layers, ranks, -1).sum(2)
+    sources = source[row, :, expert]
+    # Replace each replicated primary's total by its actual shares. Repeated
+    # replica IDs are counted once when accumulating each rank's initial load.
+    copies = all_copies[row, :, expert]
+    shares = _copy_rows(copies, sources)
+    unique = ~((expert[:, :, None] == expert[:, None, :]) & (rank[:, None] > rank[None, :])).any(2)
+    owners = primary_rank[row, expert]
+    load += (shares * unique[:, :, None]).sum(1)
+    np.add.at(load, (row, owners), -weights[row, expert] * unique)
+    ceiling = np.maximum(load.max(1), 1.12 * load.mean(1))
+    selected = full.copy()
+    for _ in range(ranks):
+        active = selected[:, :, -1] >= 0
+        without = copies.copy()
+        without[:, rank, rank] = False
+        alternative = _copy_rows(without, sources)
+        new_load = load[:, None, :] + (alternative - shares)
+        peaks = new_load.max(2)
+        local = sources[:, :, :half].sum(2)
+        extra = np.abs(local - alternative[:, :, :half].sum(2)) - np.abs(local - shares[:, :, :half].sum(2))
+        cost = (peaks - load.max(1, keepdims=True)) * _GEMM_PER_ROW + extra * row_bytes / _ROUTE_BPS - maintenance
+        cost[(~active) | (peaks > ceiling[:, None])] = np.inf
+        choice = cost.argmin(1)
+        i = np.flatnonzero(cost[np.arange(layers), choice] < 0)
+        if i.size == 0:
+            break
+        j = choice[i]
+        selected[i, j, -1] = -1
+        load[i] = new_load[i, j]
+        same = expert[i] == expert[i, j, None]
+        a, b = np.nonzero(same)
+        copies[i[a], b, j[a]] = False
+        shares[i[a], b] = alternative[i[a], j[a]]
+    return selected

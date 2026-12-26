@@ -92,10 +92,12 @@ def window_loads(counts, tp_size, steps):
 def transfers(before, targets, rank):
     """List source and destination slots in the same peer-major order for all-to-all."""
     size, width = before.shape
-    positions = np.argsort(before.ravel())[targets]
-    source = (positions[positions // width == rank] % width).tolist()
-    send = (positions // width == rank).sum(axis=1).tolist()
-    owners = positions[rank] // width
+    positions = np.argsort(before.ravel())[np.maximum(targets, 0)]
+    active = targets >= 0
+    sending = active & (positions // width == rank)
+    source = (positions[sending] % width).tolist()
+    send = sending.sum(axis=1).tolist()
+    owners = positions[rank, active[rank]] // width
     recv = np.bincount(owners, minlength=size).tolist()
     order = np.argsort(owners, kind="stable").tolist()
     return source, send, recv, order
@@ -120,7 +122,8 @@ def migration_plan(before, target, rank):
 def destinations(layout, rank):
     slots = [[] for _ in range(layout.shape[0] * (layout.shape[1] - 1))]
     for idx, expert in enumerate(layout.flat):
-        slots[expert].append(idx)
+        if expert >= 0:
+            slots[expert].append(idx)
     return [next((s for s in group if s // layout.shape[1] == rank), group[rank % len(group)]) for group in slots]
 
 
@@ -193,11 +196,15 @@ class ReplicaGradBucket:
             param.main_grad = buffer[slot]
 
     def configure(self):
-        # Invert the weight-refresh exchange. Each peer holds one replica per
-        # layer. Both ends order a peer's rows by ascending layer index.
+        # Active rows are packed by peer and then layer. Inactive layers keep a
+        # private row in this bucket but never send it over the network.
         self.send = np.sum([b.recv for b in self.blocks], axis=0).tolist()
         self.recv = np.sum([b.send for b in self.blocks], axis=0).tolist()
-        for slot, block in enumerate(sorted(self.blocks, key=lambda b: b.recv.index(1))):
+        self.active_rows = sum(self.send)
+        self.any_active = any(b.any_active for b in self.blocks)
+        for slot, block in enumerate(
+            sorted(self.blocks, key=lambda b: b.recv.index(1) if 1 in b.recv else len(b.recv))
+        ):
             self.bind(block, slot)
         entries = []
         for layer, block in enumerate(self.blocks):
@@ -207,7 +214,10 @@ class ReplicaGradBucket:
 
     @torch.no_grad()
     def launch(self, projection):
-        send = self.send_buffers[projection]
+        if not self.any_active:
+            self.work[projection] = (None, ())
+            return
+        send = self.send_buffers[projection][: self.active_rows]
         receive = send.new_empty((len(self.targets), *send.shape[1:]))
         handle = dist.all_to_all_single(receive, send, self.recv, self.send, group=self.owner.group, async_op=True)
         self.work[projection] = (handle, receive)
@@ -215,6 +225,8 @@ class ReplicaGradBucket:
     @torch.no_grad()
     def finish(self):
         for projection, (handle, receive) in enumerate(self.work):
+            if handle is None:
+                continue
             handle.wait()
             # Multiple peers may return gradients to the same primary. Preserve
             # the synchronous implementation's order within each layer.
@@ -349,10 +361,14 @@ class Block:
 
     def configure(self, layout):
         self.src, self.send, self.recv, _ = transfers(self.current, layout[:, -1:], self.group.rank())
+        self.any_active = bool((layout[:, -1] >= 0).any())
+        self.active_rows = sum(self.recv)
         dest = destinations(layout, self.group.rank())
         self.dest = torch.tensor(dest, device=self.extra[0].device)
         if self.owner.affinity:
-            ids = np.ascontiguousarray(layout.ravel(), dtype=np.int32)
+            # The kernels can read every column. Unassigned slots have zero
+            # quota and are never a destination; use a valid lookup index there.
+            ids = np.ascontiguousarray(np.maximum(layout.ravel(), 0), dtype=np.int32)
             owner = np.array([destinations(layout, r) for r in range(len(layout))], dtype=np.int32)
             self.affinity_map = tuple(torch.as_tensor(a, device=self.dest.device) for a in (ids, owner))
         if self.owner.permutation in ("fused", "fused_split"):
@@ -363,8 +379,12 @@ class Block:
     @torch.no_grad()
     def refresh(self):
         for params, extra in zip(self.params, self.extra, strict=True):
+            if not self.any_active:
+                break
             packed = torch.stack([params[i] for i in self.src]) if self.src else extra.new_empty((0, *extra.shape))
-            dist.all_to_all_single(extra.unsqueeze(0), packed, self.recv, self.send, group=self.group)
+            dist.all_to_all_single(
+                extra.unsqueeze(0)[: self.active_rows], packed, self.recv, self.send, group=self.group
+            )
         self.pending = self.owner.device_module.current_stream().record_event()
 
     def begin_layer(self):
@@ -378,9 +398,13 @@ class Block:
     @torch.no_grad()
     def merge(self):
         for params, extra in zip(self.params, self.extra, strict=True):
+            if not self.any_active:
+                break
             grad = extra.main_grad
             received = grad.new_empty((len(self.src), *grad.shape))
-            dist.all_to_all_single(received, grad.unsqueeze(0), self.send, self.recv, group=self.group)
+            dist.all_to_all_single(
+                received, grad.unsqueeze(0)[: self.active_rows], self.send, self.recv, group=self.group
+            )
             for index, row in zip(self.src, received.unbind(), strict=True):
                 params[index].main_grad.add_(row)
         self.owner.stats["merged"] += 1
@@ -656,7 +680,8 @@ class ResidentExperts:
         self.tp = pg.tp.size()
         self.share_grad = False
         self.overlap = overlap
-        self.topology_aware = permutation == "compact_topology"
+        self.dynamic_copies = permutation == "compact_dynamic"
+        self.topology_aware = self.dynamic_copies or permutation == "compact_topology"
         self.affinity = self.topology_aware or permutation == "compact_affinity"
         self.retain_placement = self.affinity or permutation == "compact_retained"
         compact = permutation == "compact" or self.retain_placement
@@ -813,6 +838,7 @@ class ResidentExperts:
         self.window_steps = 0
         self.history.zero_()
         self.layout = None
+        self.full_layout = None
         for b in self.blocks:
             b.current = self.identity
 
@@ -878,12 +904,18 @@ class ResidentExperts:
                 raw = gathered.view(self.size, *self.history.shape).cpu().numpy()
                 source = raw.transpose(1, 0, 2) / (self.tp * self.window_steps)
                 loads = (raw.sum(axis=0) / (self.tp * self.window_steps)).tolist()
-                candidate = plan_retained(loads, self.size, self.layout)
+                previous = self.full_layout if self.dynamic_copies else self.layout
+                candidate = plan_retained(loads, self.size, previous)
                 params = self.blocks[0].extra
                 elements = sum(p.numel() for p in params)
                 row_bytes = 4 * self.blocks[0].layer.config.hidden_size * params[0].element_size() + 4
                 horizon = self.interval - 1 if self.step == 1 else self.interval
-                chosen = place_by_host(source, candidate, self.layout, elements, row_bytes, horizon)
+                chosen = place_by_host(source, candidate, previous, elements, row_bytes, horizon)
+                if self.dynamic_copies:
+                    from .topology_placement import select_replica_count
+
+                    self.full_layout = chosen
+                    chosen = select_replica_count(chosen, source, elements, row_bytes)
             else:
                 loads = window_loads(self.history, self.tp, self.window_steps)
                 planner = plan_retained if self.retain_placement else solve
