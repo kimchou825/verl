@@ -643,7 +643,11 @@ def affinity_dispatcher_type(base):
             if self.block.owner.coalesce:
                 from .replica_routes import coalesce_dispatch
 
-                packed, metadata, self.x_send, self.x_recv = coalesce_dispatch(x, indices, scores, send, self.ep_group)
+                packed, metadata, self.x_send, self.x_recv, unique_ids = coalesce_dispatch(
+                    x, indices, scores, send, self.ep_group
+                )
+                if self.block.owner.combine_unique:
+                    self.reversed_local_input_permutation_mapping = unique_ids
                 self.x_bytes = x.shape[1] * x.element_size()
                 self.meta_bytes = metadata.shape[1] * metadata.element_size()
                 return packed, metadata
@@ -661,7 +665,7 @@ def affinity_dispatcher_type(base):
                 self.x_send,
                 use_nccl_stream=self.use_nccl_stream,
             )
-            # Metadata, expert outputs and their gradients retain the original route splits.
+            # Scores and receive indices travel once per expert assignment.
             metadata = all_to_all(
                 self.ep_group,
                 permuted_probs,
@@ -678,11 +682,38 @@ def affinity_dispatcher_type(base):
             # once. The gather backward sums dX per peer before the reverse A2A.
             row = global_probs[:, 1:].detach().clone(memory_format=torch.contiguous_format).view(torch.int32)
             order, counts, scores = super().dispatch_postprocess(row, global_probs[:, 0].contiguous())
-            x = global_input_tokens.index_select(0, order.reshape(-1).long())
+            order = order.reshape(-1).long()
+            x = global_input_tokens.index_select(0, order)
+            if self.block.owner.combine_unique:
+                self.output_group = order
             # The parent saw integer indices, so the gradient hook belongs here.
             if self.block.owner.training and x.requires_grad:
                 x.register_hook(self.block.ready)
             return x, counts, scores
+
+        def combine_preprocess(self, hidden_states):
+            if not self.block.owner.combine_unique:
+                return super().combine_preprocess(hidden_states)
+            bucket = self.block.entry_bucket
+            if bucket is not None and self.block.owner.training and hidden_states.requires_grad:
+                hidden_states.register_hook(bucket.enter_previous)
+            # Expert outputs are already probability weighted. The saved input
+            # indices map them to the same source/peer groups for the return.
+            ids = self.output_group
+            self.output_group = None
+            merged = hidden_states.new_zeros((int(self.x_recv.sum()), hidden_states.shape[-1]))
+            return merged.index_add_(0, ids, hidden_states)
+
+        def token_combine(self, hidden_states, async_finish=True, allocate_on_comm_stream=True):
+            if not self.block.owner.combine_unique:
+                return super().token_combine(hidden_states, async_finish, allocate_on_comm_stream)
+            return all_to_all(
+                self.ep_group,
+                hidden_states,
+                self.x_send,
+                self.x_recv,
+                use_nccl_stream=self.use_nccl_stream,
+            )
 
     return AffinityDispatcher
 
@@ -793,9 +824,15 @@ class ResidentExperts:
         refresh_layers = {
             "compact_dynamic_refresh4": 4,
             "compact_dynamic_refresh8": 8,
+            "compact_coalesce_refresh4": 4,
+            "compact_coalesce_refill4": 4,
+            "compact_bidirectional_refill4": 4,
         }.get(permutation, 1)
-        self.coalesce = permutation == "compact_coalesce"
-        self.refill = permutation == "compact_refill"
+        self.combine_unique = permutation in ("compact_bidirectional", "compact_bidirectional_refill4")
+        self.coalesce = self.combine_unique or permutation in (
+            "compact_coalesce", "compact_coalesce_refresh4", "compact_coalesce_refill4"
+        )
+        self.refill = permutation in ("compact_refill", "compact_coalesce_refill4", "compact_bidirectional_refill4")
         self.dynamic_copies = self.coalesce or self.refill or permutation == "compact_dynamic" or refresh_layers > 1
         self.topology_aware = self.dynamic_copies or permutation == "compact_topology"
         self.affinity = self.topology_aware or permutation == "compact_affinity"

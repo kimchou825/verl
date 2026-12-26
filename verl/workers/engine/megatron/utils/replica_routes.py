@@ -453,4 +453,5 @@ def coalesce_dispatch(x, indices, scores, input_splits, group):
     matrix = host.numpy()
     send = matrix[group.rank()].astype("int64")
     recv = matrix[:, group.rank()].astype("int64")
-    return x.index_select(0, packed[: int(send.sum())]), metadata, send, recv
+    unique_ids = packed[: int(send.sum())]
+    return x.index_select(0, unique_ids), metadata, send, recv, unique_ids

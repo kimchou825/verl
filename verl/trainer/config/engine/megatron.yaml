@@ -20,7 +20,11 @@ expert_replica_placement: null
 expert_replica_grad_bucket_layers: 1
 # Packed replica gradient exchange timing: ready, fc2_early, prev_layer or split.
 expert_replica_grad_schedule: ready
-# HCC permutation: logical, gather, scatter, both, direct or fused.
+# HCC also supports logical, gather, scatter, both, direct and fused permutations.
+# With hcc_overlap and 8+8 EP ranks, compact_dynamic schedules active replicas.
+# compact_coalesce_refresh4 sends each input once per peer, refreshing four layers at a time.
+# compact_coalesce_refill4 also uses local capacity. compact_bidirectional_refill4
+# additionally combines weighted outputs on the expert GPU before returning them.
 expert_replica_permutation: logical
 
 # expert tensor parallel size (null to be same as TP)
