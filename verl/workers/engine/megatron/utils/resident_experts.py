@@ -604,6 +604,20 @@ def compact_dispatcher_type(base):
     return CompactDispatcher
 
 
+class CombinePeerRows(torch.autograd.Function):
+    """Sum weighted outputs per peer. The backward needs only the row map."""
+
+    @staticmethod
+    def forward(ctx, states, ids, rows):
+        ctx.save_for_backward(ids)
+        return states.new_zeros((rows, states.shape[-1])).index_add_(0, ids, states)
+
+    @staticmethod
+    def backward(ctx, grad):
+        (ids,) = ctx.saved_tensors
+        return grad.index_select(0, ids), None, None
+
+
 def affinity_dispatcher_type(base):
     from megatron.core.transformer.moe.token_dispatcher import all_to_all
 
@@ -701,8 +715,7 @@ def affinity_dispatcher_type(base):
             # indices map them to the same source/peer groups for the return.
             ids = self.output_group
             self.output_group = None
-            merged = hidden_states.new_zeros((int(self.x_recv.sum()), hidden_states.shape[-1]))
-            return merged.index_add_(0, ids, hidden_states)
+            return CombinePeerRows.apply(hidden_states, ids, int(self.x_recv.sum()))
 
         def token_combine(self, hidden_states, async_finish=True, allocate_on_comm_stream=True):
             if not self.block.owner.combine_unique:
