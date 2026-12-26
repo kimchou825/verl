@@ -34,6 +34,56 @@ def solve(loads, size, previous=None):
     return np.array(result, dtype=np.int64)
 
 
+def plan_retained(loads, size, previous, tolerance=0.05):
+    """Keep placements whose projected busiest rank is within tolerance of the mean."""
+
+    def estimate(counts, slots):
+        copies = np.bincount(slots.ravel(), minlength=len(counts))
+        return (counts[slots] / copies[slots]).sum(axis=1).max()
+
+    result = []
+    identity = list(range(len(loads[0])))
+    width = len(identity) // size
+    initial = [identity[i : i + width] for i in range(0, len(identity), width)]
+    for layer, counts in enumerate(loads):
+        weights = np.asarray(counts, dtype=np.float64)
+        prior = previous[layer] if previous is not None else None
+        if prior is not None:
+            peak = estimate(weights, prior)
+            if peak <= (1 + tolerance) * weights.sum() / size:
+                result.append(prior)
+                continue
+        planner = ExpertPlacementOptimizer(len(counts), 1, layer, replica_expert=size)
+        planner.npus_per_node = size
+        planner.get_expert_load({i: n for i, n in enumerate(counts) if n})
+        old = initial if prior is None else prior[:, :-1].tolist()
+        candidate = np.asarray(planner.solve_with_coactivation_constraint(old), dtype=np.int64)
+        if prior is not None and estimate(weights, candidate) >= peak:
+            candidate = prior
+        result.append(candidate)
+    return np.stack(result)
+
+
+def grouped_transfers(blocks, targets, rank):
+    """Match outgoing and incoming expert slots by peer, then layer and destination slot."""
+    size, width = targets.shape[1:]
+    before = np.stack([b.current for b in blocks])
+    prev = np.argsort(before.reshape(len(blocks), -1), axis=1)
+    origin = np.take_along_axis(prev, targets.reshape(len(blocks), -1), axis=1).reshape(targets.shape)
+    changed = before != targets
+    outgoing = changed & (origin // width == rank)
+    send = outgoing.sum(axis=(0, 2)).tolist()
+    peer, layer, slot = np.nonzero(outgoing.transpose(1, 0, 2))
+    source = list(zip(layer.tolist(), (origin[layer, peer, slot] % width).tolist(), strict=True))
+    layer, slot = np.nonzero(changed[:, rank, :])
+    owners = origin[layer, rank, slot] // width
+    recv = np.bincount(owners, minlength=size).tolist()
+    order = np.argsort(owners, kind="stable")
+    dest = list(zip(layer[order].tolist(), slot[order].tolist(), strict=True))
+    moved = int((origin // width != np.arange(size)[None, :, None]).sum())
+    return source, send, recv, dest, moved
+
+
 def window_loads(counts, tp_size, steps):
     """Mean assignments per update. TP ranks receive identical R3 targets."""
     return (counts.to(torch.float64) / (tp_size * steps)).tolist()
@@ -566,7 +616,8 @@ class ResidentExperts:
         self.tp = pg.tp.size()
         self.share_grad = False
         self.overlap = overlap
-        compact = permutation == "compact"
+        self.retain_placement = permutation == "compact_retained"
+        compact = permutation == "compact" or self.retain_placement
         self.local_replica = permutation == "fused_local"
         if self.local_replica or compact:
             permutation = "fused"
@@ -748,14 +799,20 @@ class ResidentExperts:
         self.step += 1
         self.window_steps += 1
         lens = data["input_ids"].offsets().diff().tolist()
-        for route, n in zip(data["routed_experts"].unbind(), lens, strict=True):
-            ids = (
-                route[: n - 1]
-                .transpose(0, 1)
-                .reshape(len(self.blocks), -1)
-                .to(device=self.history.device, dtype=torch.long)
-            )
+        if self.retain_placement:
+            # Exclude the last position before packing, just as in the per-sequence path.
+            rows = torch.cat([route[: n - 1] for route, n in zip(data["routed_experts"].unbind(), lens, strict=True)])
+            ids = rows.to(device=self.history.device, dtype=torch.long).transpose(0, 1).reshape(len(self.blocks), -1)
             self.history.scatter_add_(1, ids, torch.ones_like(ids))
+        else:
+            for route, n in zip(data["routed_experts"].unbind(), lens, strict=True):
+                ids = (
+                    route[: n - 1]
+                    .transpose(0, 1)
+                    .reshape(len(self.blocks), -1)
+                    .to(device=self.history.device, dtype=torch.long)
+                )
+                self.history.scatter_add_(1, ids, torch.ones_like(ids))
         if self.step != 1 and self.step % self.interval:
             return
         dist.all_reduce(self.history, group=self.ep)
@@ -764,7 +821,8 @@ class ResidentExperts:
         )
         if self.ep.rank() == 0:
             loads = window_loads(self.history, self.tp, self.window_steps)
-            layout.copy_(torch.from_numpy(solve(loads, self.size, self.layout)))
+            planner = plan_retained if self.retain_placement else solve
+            layout.copy_(torch.from_numpy(planner(loads, self.size, self.layout)))
         dist.broadcast(layout, group_src=0, group=self.ep)
         self.history.zero_()
         self.stats["scheduled"] = True
@@ -778,7 +836,50 @@ class ResidentExperts:
         return proposed
 
     @torch.no_grad()
+    def migrate_group(self, blocks, targets):
+        """Move identical tensors across several layers in one exchange per state bank."""
+        source, send, recv, order, moved = grouped_transfers(blocks, targets, self.group.rank())
+        for projection in range(2):
+            params = [b.params[projection] for b in blocks]
+            masters = [[self.masters[p] for p in row] for row in params]
+            banks = [params, masters]
+            if self.state.get(masters[0][0]):
+                for key in ("exp_avg", "exp_avg_sq"):
+                    banks.append([[self.state[p][key] for p in row] for row in masters])
+            for bank in banks:
+                sample = bank[0][0]
+                if source:
+                    packed = torch.stack([bank[layer][slot] for layer, slot in source])
+                else:
+                    packed = sample.new_empty((0, *sample.shape))
+                received = sample.new_empty((len(order), *sample.shape))
+                dist.all_to_all_single(received, packed, recv, send, group=self.group)
+                for row, (layer, slot) in zip(received.unbind(), order, strict=True):
+                    bank[layer][slot].copy_(row)
+        for b, target in zip(blocks, targets, strict=True):
+            b.current = target
+        return moved
+
+    def place_retained(self, proposed):
+        changed = (
+            np.arange(len(self.blocks))
+            if self.layout is None
+            else np.flatnonzero(np.any(proposed != self.layout, axis=(1, 2)))
+        )
+        active = [i for i in changed if not np.array_equal(self.blocks[i].current, proposed[i, :, :-1])]
+        for start in range(0, len(active), 4):
+            indices = active[start : start + 4]
+            self.stats["moved"] += self.migrate_group([self.blocks[i] for i in indices], proposed[indices, :, :-1])
+        self.layout = proposed
+        for i in changed:
+            self.blocks[i].configure(proposed[i])
+        for bucket in self.buckets:
+            bucket.configure()
+
+    @torch.no_grad()
     def place(self, proposed):
+        if self.retain_placement:
+            return self.place_retained(proposed)
         self.layout = proposed
         for b, row in zip(self.blocks, self.layout, strict=True):
             self.stats["moved"] += b.migrate(row[:, :-1])
