@@ -620,7 +620,7 @@ def affinity_dispatcher_type(base):
             # Replace the normal dispatch metadata gather; no second collective.
             dist.all_gather_into_tensor(old, local.unsqueeze(0), group=self.ep_group)
             ids, owner = self.block.affinity_map
-            new = local_quotas(old, owner, ids)
+            new = local_quotas(old, owner, ids, self.block.owner.refill)
             rank = self.ep_group.rank()
             sizes = new[rank]
             self.input_splits = sizes.view(self.ep_size, self.num_local_experts).sum(1)
@@ -747,7 +747,8 @@ class ResidentExperts:
             "compact_dynamic_refresh4": 4,
             "compact_dynamic_refresh8": 8,
         }.get(permutation, 1)
-        self.dynamic_copies = permutation == "compact_dynamic" or refresh_layers > 1
+        self.refill = permutation == "compact_refill"
+        self.dynamic_copies = self.refill or permutation == "compact_dynamic" or refresh_layers > 1
         self.topology_aware = self.dynamic_copies or permutation == "compact_topology"
         self.affinity = self.topology_aware or permutation == "compact_affinity"
         self.retain_placement = self.affinity or permutation == "compact_retained"

@@ -208,7 +208,76 @@ def _local_quotas(old, owner, ids, new, S: tl.constexpr, E: tl.constexpr, N: tl.
     tl.store(new + src * S + slot, result)
 
 
-def local_quotas(old, owner, ids):
+@triton.jit
+def _refill_budget(old, owner, ids, budget, S: tl.constexpr, E: tl.constexpr, N: tl.constexpr):
+    # One CTA per receiver rank. Padding slot width to N simplifies the two reductions.
+    dst = tl.program_id(0)
+    r = tl.arange(0, N)
+    z = tl.arange(0, N * N)
+    physical = z // N * (S // N) + z % N
+    valid = z % N < S // N
+    recv = tl.load(old + r[:, None] * S + physical[None, :], valid[None, :], other=0)
+    rows = tl.sum(tl.reshape(tl.sum(recv, 0), (N, N)), 1)
+    free = tl.max(rows, 0) - tl.sum(tl.where(r == dst, rows, 0), 0)
+
+    slot = dst * (S // N) + r
+    live = r < S // N
+    logical = tl.load(ids + slot, live, other=0)
+    target = tl.load(owner + r[:, None] * E + logical[None, :])
+    weight = tl.load(old + r[:, None] * S + target)
+    same_src = r[:, None] // (N // 2) == dst // (N // 2)
+    same_dst = target // (S // 2) == dst // (N // 2)
+    delta = tl.sum(tl.where(same_src, weight, 0) - tl.where(same_dst, weight, 0), 0)
+    # Ignore disabled slots even if their placeholder ID has positive unsatisfied demand.
+    active = tl.load(owner + dst * E + logical) == slot
+    need = tl.where(live & active, tl.maximum(0, delta), 0)
+    denom = tl.maximum(1, tl.maximum(tl.sum(need, 0), free))
+    take = (need.to(tl.int64) * free // denom).to(tl.int32)
+    tl.store(budget + slot, take, live)
+
+
+@triton.jit
+def _paired_refill(old, owner, ids, budget, new, S: tl.constexpr, E: tl.constexpr, N: tl.constexpr):
+    src = tl.program_id(0)
+    slot = tl.program_id(1)
+    expert = tl.load(ids + slot)
+    ranks = tl.arange(0, N)
+    targets = tl.load(owner + ranks * E + expert)
+    rows = tl.load(old + ranks * S + targets)
+    remote = (targets // (S // 2)) != (ranks // (N // 2))
+    outbound = tl.where(remote, rows, 0)
+    same = ranks // (N // 2) == src // (N // 2)
+    prior = tl.sum(tl.where(same & (ranks < src), outbound, 0), 0)
+    demand = tl.sum(tl.where(ranks == src, outbound, 0), 0)
+    inbound = tl.where(same, 0, outbound)
+    ends = tl.cumsum(inbound, 0)
+    overlap = tl.maximum(0, tl.minimum(ends, prior + demand) - tl.maximum(ends - inbound, prior))
+    matched = tl.sum(overlap, 0)
+    local = tl.sum(tl.where(targets == slot, overlap, 0), 0)
+
+    # Only unmet requests after opposite-flow pairing can consume headroom.
+    settled = tl.sum(inbound, 0)
+    lo = tl.maximum(0, prior - settled)
+    hi = tl.maximum(0, prior + demand - settled)
+    allowance = tl.load(budget + targets, same & (targets // (S // N) == ranks), other=0)
+    total = tl.sum(allowance, 0)
+    offset = tl.sum(tl.where(targets < slot, allowance, 0), 0)
+    size = tl.sum(tl.where(targets == slot, allowance, 0), 0)
+    take = tl.maximum(0, tl.minimum(hi, offset + size) - tl.maximum(lo, offset))
+    give = tl.minimum(hi, total) - tl.minimum(lo, total)
+    original = tl.load(owner + src * E + expert)
+    result = tl.load(old + src * S + slot) + local + take - tl.where(slot == original, matched + give, 0)
+    tl.store(new + src * S + slot, result)
+
+
+def local_quotas(old, owner, ids, refill=False):
+    if refill:
+        n, slots = old.shape
+        budget = old.new_empty((slots,))
+        result = old.new_empty(old.shape)
+        _refill_budget[(n,)](old, owner, ids, budget, slots, owner.shape[1], n, num_warps=4)
+        _paired_refill[(n, slots)](old, owner, ids, budget, result, slots, owner.shape[1], n, num_warps=1)
+        return result
     n, slots = old.shape
     result = torch.empty_like(old)
     _local_quotas[(n, slots)](old, owner, ids, result, slots, owner.shape[1], n, num_warps=1)
