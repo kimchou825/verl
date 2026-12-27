@@ -211,20 +211,22 @@ def _local_quotas(old, owner, ids, new, S: tl.constexpr, E: tl.constexpr, N: tl.
 
 @triton.jit
 def _refill_budget(
-    old, owner, ids, budget, S: tl.constexpr, E: tl.constexpr, N: tl.constexpr
+    old, owner, ids, budget, S: tl.constexpr, E: tl.constexpr, N: tl.constexpr, W: tl.constexpr
 ):
-    # One CTA per receiver rank. Padding slot width to N simplifies the two reductions.
+    # Each destination owns S // N slots, including its replica. The padded
+    # slot width W can exceed the rank count N (17 slots for E256, EP16).
     dst = tl.program_id(0)
     r = tl.arange(0, N)
-    z = tl.arange(0, N * N)
-    physical = z // N * (S // N) + z % N
-    valid = z % N < S // N
+    z = tl.arange(0, N * W)
+    physical = z // W * (S // N) + z % W
+    valid = z % W < S // N
     recv = tl.load(old + r[:, None] * S + physical[None, :], valid[None, :], other=0)
-    rows = tl.sum(tl.reshape(tl.sum(recv, 0), (N, N)), 1)
+    rows = tl.sum(tl.reshape(tl.sum(recv, 0), (N, W)), 1)
     free = tl.max(rows, 0) - tl.sum(tl.where(r == dst, rows, 0), 0)
 
-    slot = dst * (S // N) + r
-    live = r < S // N
+    local = tl.arange(0, W)
+    slot = dst * (S // N) + local
+    live = local < S // N
     logical = tl.load(ids + slot, live, other=0)
     target = tl.load(owner + r[:, None] * E + logical[None, :])
     weight = tl.load(old + r[:, None] * S + target)
@@ -289,7 +291,8 @@ def local_quotas(old, owner, ids, refill=False):
         n, slots = old.shape
         budget = old.new_empty((slots,))
         result = old.new_empty(old.shape)
-        _refill_budget[(n,)](old, owner, ids, budget, slots, owner.shape[1], n, num_warps=4)
+        width = triton.next_power_of_2(slots // n)
+        _refill_budget[(n,)](old, owner, ids, budget, slots, owner.shape[1], n, width, num_warps=4)
         _paired_refill[(n, slots)](old, owner, ids, budget, result, slots, owner.shape[1], n, num_warps=1)
         return result
     n, slots = old.shape
