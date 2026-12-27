@@ -25,6 +25,7 @@ expert_replica_grad_schedule: ready
 # compact_coalesce_refresh4 sends each input once per peer, refreshing four layers at a time.
 # compact_coalesce_refill4 also uses local capacity. compact_bidirectional_refill4
 # additionally combines weighted outputs on the expert GPU before returning them.
+# compact_relay_refill4 sends a token once per remote host and forwards it to its other expert GPUs.
 expert_replica_permutation: logical
 
 # expert tensor parallel size (null to be same as TP)

@@ -655,11 +655,18 @@ def affinity_dispatcher_type(base):
             )
             self.reversed_local_input_permutation_mapping = indices
             if self.block.owner.coalesce:
-                from .replica_routes import coalesce_dispatch
+                if self.block.owner.relay_group is not None:
+                    from .expert_relay import relay_dispatch
 
-                packed, metadata, self.x_send, self.x_recv, unique_ids = coalesce_dispatch(
-                    x, indices, scores, send, self.ep_group
-                )
+                    packed, metadata, self.x_send, self.x_recv, unique_ids, self.hop_send, self.hop_recv = (
+                        relay_dispatch(x, indices, scores, send, self.ep_group)
+                    )
+                else:
+                    from .replica_routes import coalesce_dispatch
+
+                    packed, metadata, self.x_send, self.x_recv, unique_ids = coalesce_dispatch(
+                        x, indices, scores, send, self.ep_group
+                    )
                 if self.block.owner.combine_unique:
                     self.reversed_local_input_permutation_mapping = unique_ids
                 self.x_bytes = x.shape[1] * x.element_size()
@@ -687,6 +694,20 @@ def affinity_dispatcher_type(base):
                 self.input_splits,
                 use_nccl_stream=self.use_nccl_stream,
             )
+            relay = self.block.owner.relay_group
+            if relay is not None:
+                from .expert_relay import forwarding_rows
+
+                self.forward_ids = forwarding_rows(metadata, len(x), int(self.hop_send.sum()))
+                forwarded = all_to_all(
+                    relay,
+                    x.index_select(0, self.forward_ids),
+                    self.hop_recv,
+                    self.hop_send,
+                    use_nccl_stream=self.use_nccl_stream,
+                )
+                x = torch.cat((x, forwarded), dim=0)
+                metadata = metadata[:, :-1]
             return x, metadata
 
         def dispatch_postprocess(self, global_input_tokens, global_probs):
@@ -715,11 +736,24 @@ def affinity_dispatcher_type(base):
             # indices map them to the same source/peer groups for the return.
             ids = self.output_group
             self.output_group = None
-            return CombinePeerRows.apply(hidden_states, ids, int(self.x_recv.sum()))
+            rows = int(self.x_recv.sum())
+            if self.block.owner.relay_group is not None:
+                rows += int(self.hop_recv.sum())
+            return CombinePeerRows.apply(hidden_states, ids, rows)
 
         def token_combine(self, hidden_states, async_finish=True, allocate_on_comm_stream=True):
             if not self.block.owner.combine_unique:
                 return super().token_combine(hidden_states, async_finish, allocate_on_comm_stream)
+            relay = self.block.owner.relay_group
+            if relay is not None:
+                # Reverse the local hop before returning each source row across hosts.
+                n = int(self.x_recv.sum())
+                primary, secondary = hidden_states.split((n, int(self.hop_recv.sum())))
+                returned = all_to_all(
+                    relay, secondary, self.hop_send, self.hop_recv, use_nccl_stream=self.use_nccl_stream
+                )
+                hidden_states = primary + CombinePeerRows.apply(returned, self.forward_ids, n)
+                self.forward_ids = None
             return all_to_all(
                 self.ep_group,
                 hidden_states,
@@ -840,12 +874,17 @@ class ResidentExperts:
             "compact_coalesce_refresh4": 4,
             "compact_coalesce_refill4": 4,
             "compact_bidirectional_refill4": 4,
+            "compact_relay_refill4": 4,
         }.get(permutation, 1)
-        self.combine_unique = permutation in ("compact_bidirectional", "compact_bidirectional_refill4")
+        relay = permutation == "compact_relay_refill4"
+        self.relay_group = None
+        self.combine_unique = relay or permutation in ("compact_bidirectional", "compact_bidirectional_refill4")
         self.coalesce = self.combine_unique or permutation in (
             "compact_coalesce", "compact_coalesce_refresh4", "compact_coalesce_refill4"
         )
-        self.refill = permutation in ("compact_refill", "compact_coalesce_refill4", "compact_bidirectional_refill4")
+        self.refill = relay or permutation in (
+            "compact_refill", "compact_coalesce_refill4", "compact_bidirectional_refill4"
+        )
         self.dynamic_copies = self.coalesce or self.refill or permutation == "compact_dynamic" or refresh_layers > 1
         self.topology_aware = self.dynamic_copies or permutation == "compact_topology"
         self.affinity = self.topology_aware or permutation == "compact_affinity"
@@ -924,6 +963,7 @@ class ResidentExperts:
         self.refresh_layers = 1
         self.refresh_buckets = ()
         self.set_refresh_layers(refresh_layers)
+        self.set_relay(relay)
         finalize = cfg.finalize_model_grads_func
 
         def finish(*args, **kwargs):
@@ -945,6 +985,27 @@ class ResidentExperts:
             return finalize(*args, **kwargs)
 
         cfg.finalize_model_grads_func = finish
+
+    def set_relay(self, enabled):
+        """Switch host-local forwarding between updates. EP ranks are contiguous within each host."""
+        if enabled == (self.relay_group is not None):
+            return
+        if self.training or self.inflight is not None or self.deferred is not None:
+            raise ValueError("Change expert forwarding only between training steps")
+        if not enabled:
+            dist.destroy_process_group(self.relay_group)
+            self.relay_group = None
+            return
+        if not (self.size == 16 and self.combine_unique and self.coalesce and self.affinity):
+            raise ValueError("Host relay requires bidirectional coalescing on two groups of eight EP ranks")
+        from .expert_relay import relay_selector
+
+        relay_selector()
+        ranks = dist.get_process_group_ranks(self.ep)
+        for offset in (0, 8):
+            group = dist.new_group(ranks[offset : offset + 8], backend=dist.get_backend(self.ep))
+            if self.ep.rank() // 8 == offset // 8:
+                self.relay_group = group
 
     def set_refresh_layers(self, layers):
         """Prefetch the next group as the current group starts, once per model update."""

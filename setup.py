@@ -96,6 +96,7 @@ setup(
         "verl": [
             "trainer/config/*.yaml",
             "trainer/config/*/*.yaml",
+            "workers/engine/megatron/utils/relay_select.c",
             "experimental/*/config/*.yaml",
         ],
     },
