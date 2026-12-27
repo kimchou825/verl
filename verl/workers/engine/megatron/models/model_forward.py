@@ -132,6 +132,7 @@ def gptmodel_forward_model_engine(
     router_padding_mask: torch.Tensor | None = None,
     mtp_loss_normalization_factor: float | None = None,
     position_ids: torch.Tensor | None = None,
+    fp32_output: bool = True,
 ):
     """Default forward pass for GPT models with optional sequence packing."""
 
@@ -144,6 +145,9 @@ def gptmodel_forward_model_engine(
     use_fp8_padding = quant_align_size is not None
 
     model_kwargs = {}
+    if not fp32_output:
+        # Float16Module otherwise creates an FP32 copy of the entire local vocabulary.
+        model_kwargs["fp32_output"] = False
     if "pixel_values" in multi_modal_inputs:
         model_kwargs["pixel_values"] = multi_modal_inputs["pixel_values"].to(input_ids.device)
     if "image_grid_thw" in multi_modal_inputs:

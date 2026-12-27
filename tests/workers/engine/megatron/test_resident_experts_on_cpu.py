@@ -29,6 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "verl/workers/engin
 from utils.hcc_placement import ExpertPlacementOptimizer  # noqa: E402
 from utils.resident_experts import (  # noqa: E402
     Block,
+    CombinePeerRows,
     PermuteRows,
     ResidentExperts,
     destinations,
@@ -36,7 +37,6 @@ from utils.resident_experts import (  # noqa: E402
     migration_plan,
     physical_routes,
     solve,
-    transfers,
     window_loads,
 )
 
@@ -55,6 +55,7 @@ def check_shared_gradients(rank, overlap):
         block.owner = owner
         block.bucket = None
         block.group = dist.group.WORLD
+        block.any_active, block.active_rows = True, 1
         block.src = [0]
         block.send = block.recv = [rank, 1 - rank]
         block.remaining = 2
@@ -97,6 +98,8 @@ def check_packed_gradients(rank):
     owner.stream = torch.cpu.Stream()
     owner.group = dist.group.WORLD
     owner.layout = None
+    owner.local_replica = False
+    owner.permutation = "fused"
     owner.blocks = []
     for _ in range(19):
         block = Block.__new__(Block)
@@ -122,6 +125,7 @@ def check_packed_gradients(rank):
             owner.stats = {"merged": 0, "buckets": 0}
             expected = {}
             for i, b in enumerate(owner.blocks):
+                b.any_active, b.active_rows = True, 1
                 b.remaining = 2
                 # Some layers return two replicas to one rank, leaving the other empty.
                 peers = [(i + update) % 2, (i // 2 + update) % 2]
@@ -174,6 +178,8 @@ def run_rank(rank, rendezvous):
     local_opt = torch.optim.AdamW(main, lr=0.01)
     b.owner = SimpleNamespace(
         device_module=torch.cuda,
+        affinity=False,
+        permutation="fused",
         masters=dict(zip(params, main, strict=True)),
         state=local_opt.state,
         stats={"merged": 0},
@@ -182,7 +188,7 @@ def run_rank(rank, rendezvous):
         if step == 1 or step == 10:
             layout = np.array([[2, 0, 1], [1, 3, 2]]) if step == 1 else np.array([[1, 0, 3], [2, 3, 0]])
             b.migrate(layout[:, :-1])
-            b.src, b.send, b.recv, _ = transfers(b.current, layout[:, -1:], rank)
+            b.configure(layout)
             np.testing.assert_array_equal(layout.ravel()[destinations(layout, rank)], np.arange(4))
         with patch("torch.cuda.current_stream"):
             b.refresh()
@@ -306,7 +312,22 @@ def test_export():
     assert [exported[name] for name, _ in names] == [1, 2, 0, 3]
 
 
+def test_compact_return_keeps_indices_only():
+    ids = torch.tensor([1, 0, 1, 3, 0, 1])
+    states = torch.randn(6, 12, requires_grad=True)
+    reference = states.new_zeros(4, 12).index_add_(0, ids, states)
+    merged = CombinePeerRows.apply(states, ids, 4)
+    assert len(merged.grad_fn.saved_tensors) == 1
+    assert merged.grad_fn.saved_tensors[0] is ids
+    seed = torch.randn_like(reference)
+    torch.testing.assert_close(merged, reference, atol=0, rtol=0)
+    (got,) = torch.autograd.grad(merged, states, seed)
+    (want,) = torch.autograd.grad(reference, states, seed)
+    torch.testing.assert_close(got, want, atol=0, rtol=0)
+
+
 if __name__ == "__main__":
+    test_compact_return_keeps_indices_only()
     test_permutation_and_gradients()
     test_repeated_replica_load()
     test_one_instance_per_rank()

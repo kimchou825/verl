@@ -1294,6 +1294,7 @@ class MegatronEngineWithLMHead(MegatronEngine):
         label,
         temperature,
         *,
+        chunked_log_probs: bool = False,
         calculate_sum_pi_squared: bool,
         calculate_entropy: bool,
         distillation_use_topk: bool,
@@ -1310,6 +1311,10 @@ class MegatronEngineWithLMHead(MegatronEngine):
         # avoid non-positive temperature such as padding
         temperature[temperature <= 0] = 1e-8
         assert torch.all(temperature > 0).item(), f"temperature tensor must be positive. Got {temperature}"
+        if chunked_log_probs:
+            from verl.workers.engine.megatron.utils.chunked_log_probs import low_memory_log_probs
+
+            return {"log_probs": low_memory_log_probs(logits, label, temperature)}
         logits.div_(temperature.unsqueeze(dim=-1).to(logits.dtype))
         ret = {}
         # sum_pi_squared is non-destructive — must run before vocab_parallel_entropy.
@@ -1507,8 +1512,17 @@ class MegatronEngineWithLMHead(MegatronEngine):
             forward_fn = get_mcore_engine_forward_fn(self.model_config.hf_config)
             data_format = "thd" if self.engine_config.use_remove_padding else "bshd"
 
+            # Only the log-probability path can consume BF16 shards directly.
+            chunked_log_probs = (
+                self.resident_experts is not None
+                and self.resident_experts.low_memory
+                and self.param_dtype == torch.bfloat16
+                and not (calculate_entropy or calculate_sum_pi_squared or distillation_use_topk or distillation_only)
+                and not score_centering
+            )
             logits_processor = partial(
                 self._lm_head_logits_processor,
+                chunked_log_probs=chunked_log_probs,
                 calculate_sum_pi_squared=calculate_sum_pi_squared,
                 calculate_entropy=calculate_entropy,
                 distillation_use_topk=distillation_use_topk,
@@ -1547,6 +1561,7 @@ class MegatronEngineWithLMHead(MegatronEngine):
                 model,
                 input_ids,
                 multi_modal_inputs,
+                fp32_output=not chunked_log_probs,
                 logits_processor=logits_processor,
                 logits_processor_args=logits_processor_args,
                 vision_model=hasattr(self.model_config.hf_config, "vision_config"),

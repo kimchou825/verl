@@ -352,6 +352,32 @@ class ReplicaGradBucket:
             self.drain()
 
 
+class CheckpointedExperts(torch.nn.Module):
+    """Checkpoint the local expansion and both grouped projections, keeping collectives outside."""
+
+    def __init__(self, block):
+        super().__init__()
+        self.block = block
+        self.experts = block.ext
+
+    def forward(self, rows, counts, scores):
+        from megatron.core import tensor_parallel
+
+        # Each microbatch needs its own row order. The dispatcher releases its
+        # copy at combine time and will be reused before backward.
+        order = self.block.dispatcher.output_group
+
+        def run(compact, probabilities):
+            expanded = compact.index_select(0, order)
+            if expanded.requires_grad:
+                expanded.register_hook(self.block.ready)
+            values, bias = self.experts(expanded, counts, probabilities)
+            assert bias is None
+            return values
+
+        return tensor_parallel.checkpoint(run, False, rows, scores), None
+
+
 class Block:
     def __init__(self, layer, pg, dispatcher, width, controller):
         self.layer, self.native = layer, layer.experts
@@ -371,6 +397,7 @@ class Block:
             extra.main_grad = torch.zeros_like(extra, dtype=params[0].main_grad.dtype)
             self.params.append(params)
             self.extra.append(extra)
+        self.checkpointed = CheckpointedExperts(self) if controller.checkpoint_experts else None
         self.current = controller.identity
         self.pending = None
         self.refresh_bucket = None
@@ -718,9 +745,11 @@ def affinity_dispatcher_type(base):
             row = global_probs[:, 1:].detach().clone(memory_format=torch.contiguous_format).view(torch.int32)
             order, counts, scores = super().dispatch_postprocess(row, global_probs[:, 0].contiguous())
             order = order.reshape(-1).long()
-            x = global_input_tokens.index_select(0, order)
             if self.block.owner.combine_unique:
                 self.output_group = order
+            if self.block.checkpointed is not None and self.block.owner.training:
+                return global_input_tokens, counts, scores
+            x = global_input_tokens.index_select(0, order)
             # The parent saw integer indices, so the gradient hook belongs here.
             if self.block.owner.training and x.requires_grad:
                 x.register_hook(self.block.ready)
@@ -761,6 +790,18 @@ def affinity_dispatcher_type(base):
                 self.x_recv,
                 use_nccl_stream=self.use_nccl_stream,
             )
+
+        def combine_postprocess(self, hidden_states):
+            if not self.block.owner.low_memory:
+                return super().combine_postprocess(hidden_states)
+            # A row may return from multiple GPUs. Its derivative is a gather,
+            # so retaining the entire source tensor for index_add is unnecessary.
+            result = CombinePeerRows.apply(
+                hidden_states, self.reversed_local_input_permutation_mapping, self.hidden_shape_before_permute[0]
+            ).view(self.hidden_shape)
+            if self.shared_experts is not None:
+                result = result + self.shared_experts.get_output()
+            return result
 
     return AffinityDispatcher
 
@@ -868,7 +909,11 @@ class ResidentExperts:
         self.tp = pg.tp.size()
         self.share_grad = False
         self.overlap = overlap
+        self.checkpoint_experts = permutation == "compact_relay_experts"
+        self.low_memory = self.checkpoint_experts or permutation == "compact_relay_lowmem"
         refresh_layers = {
+            "compact_relay_experts": 4,
+            "compact_relay_lowmem": 4,
             "compact_dynamic_refresh4": 4,
             "compact_dynamic_refresh8": 8,
             "compact_coalesce_refresh4": 4,
@@ -876,7 +921,7 @@ class ResidentExperts:
             "compact_bidirectional_refill4": 4,
             "compact_relay_refill4": 4,
         }.get(permutation, 1)
-        relay = permutation == "compact_relay_refill4"
+        relay = self.low_memory or permutation == "compact_relay_refill4"
         self.relay_group = None
         self.combine_unique = relay or permutation in ("compact_bidirectional", "compact_bidirectional_refill4")
         self.coalesce = self.combine_unique or permutation in (
@@ -915,6 +960,13 @@ class ResidentExperts:
             or cfg.moe_router_padding_for_quantization
         ):
             raise ValueError("HCC requires dropless grouped experts, EP=world, ETP=1, fused wgrad and synchronous DDP")
+        if self.checkpoint_experts and (
+            cfg.recompute_granularity == "full"
+            or any(layer.moe_layer_recompute for layer in layers)
+            or cfg.overlap_dispatch_backward_with_experts_wgrad
+            or cfg.delay_wgrad_compute
+        ):
+            raise ValueError("Local expert checkpointing requires synchronous wgrad and no outer MoE checkpoint")
         self.device_module = get_torch_device()
         self.group = dist.new_group(dist.get_process_group_ranks(pg.ep), backend=get_nccl_backend())
         self.stream = self.device_module.Stream()
@@ -1263,7 +1315,10 @@ class ResidentExperts:
                 raise ValueError("Split replicas require SwiGLU with output weighting")
             self.replica_stream = torch.cuda.Stream()
         for b in self.blocks:
-            b.layer.experts = b.native if split else b.ext
+            if self.training and b.checkpointed is not None:
+                b.layer.experts = b.checkpointed
+            else:
+                b.layer.experts = b.native if split else b.ext
             b.layer.token_dispatcher = b.dispatcher
             b.remaining = self.micro_count if self.training else 0
             for p in b.extra:

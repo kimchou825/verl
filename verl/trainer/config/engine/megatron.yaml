@@ -26,6 +26,9 @@ expert_replica_grad_schedule: ready
 # compact_coalesce_refill4 also uses local capacity. compact_bidirectional_refill4
 # additionally combines weighted outputs on the expert GPU before returning them.
 # compact_relay_refill4 sends a token once per remote host and forwards it to its other expert GPUs.
+# compact_relay_lowmem also keeps only return indices and uses chunked FP32 log-probability calculations.
+# Pair it with selective core_attn + moe_act or full uniform layer recomputation.
+# compact_relay_experts checkpoints the local expert MLP with compact rows. Use core_attn recomputation only.
 expert_replica_permutation: logical
 
 # expert tensor parallel size (null to be same as TP)
