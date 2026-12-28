@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run from the veRL checkout in an environment with its FSDP and vLLM dependencies.
 set -euo pipefail
-mode=${1:?Choose native, tuned, cpuadam, serial, verify, overlap, delta or verify_delta}
+mode=${1:?Choose a training mode from early_release.md}
 shift
 export PYTHONPATH="$PWD:${PYTHONPATH:-}"
 export OMP_NUM_THREADS=${THREADS:-16}
@@ -13,15 +13,28 @@ case "$mode" in
     cpuadam)
         options+=("$optim.optimizer_impl=examples.grpo_trainer.early_release_cpu_adam"
                   "$optim.optimizer=ShardedCPUAdam") ;;
-    serial|verify|overlap|delta|verify_delta)
+    serial|verify|overlap|delta|verify_delta|shared|verify_shared|ssd_delta|verify_ssd_delta|ssd_shared|verify_ssd_shared)
         execution=overlap
         verify=false
+        extra=
         if [[ $mode == serial ]]; then execution=serial; fi
-        if [[ $mode == delta || $mode == verify_delta ]]; then execution=delta; fi
-        if [[ $mode == verify || $mode == verify_delta ]]; then verify=true; fi
+        if [[ $mode == *delta ]]; then execution=delta; fi
+        if [[ $mode == verify* ]]; then verify=true; fi
+        if [[ $mode == *shared ]]; then
+            extra=",shared_policy:true"
+            case "${PUBLISH:-early}" in
+                early) ;;
+                full) execution=serial ;;
+                *) echo "PUBLISH must be early or full" >&2; exit 2 ;;
+            esac
+        fi
+        if [[ $mode == *ssd_* ]]; then
+            : "${MOMENT_DIR:?Set MOMENT_DIR to a writable local SSD directory on every worker}"
+            extra+=",moment_dir:'$MOMENT_DIR',moment_keep_pct:${KEEP_PCT:-0}"
+        fi
         options+=("$optim.optimizer_impl=verl.workers.engine.fsdp.early_release"
                   "$optim.optimizer=EarlyReleaseAdamW"
-                  "$optim.override_optimizer_config={execution:$execution,verify:$verify}") ;;
+                  "$optim.override_optimizer_config={execution:$execution,verify:$verify$extra}") ;;
     *) echo "Unknown experiment mode: $mode" >&2; exit 2 ;;
 esac
 export MKL_NUM_THREADS="$OMP_NUM_THREADS"

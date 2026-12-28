@@ -96,3 +96,37 @@ done
 ```
 
 每个进程的 `policy_checked` 给出更新编号和核对的元素数。`policy_exchange` 中的 `bytes_sent` 包含每个张量 4 字节的计数和每个实际变化元素 6 字节的记录，另有一次长度交换。两端相加得到该步的双向数据量。
+
+## 单机共享 BF16 权重与 SSD 动量
+
+单机 FSDP2 的各进程可以映射同一份 BF16 采样权重。每个进程只更新自己拥有的行，写完后等待全组就绪，再把该版本交给采样服务。共享模式要求所有训练进程使用同一个 Linux `/dev/shm`，其可用空间须能容纳整份 BF16 权重及其他共享对象。多机训练使用 `delta` 或 `ssd_delta`，每个进程维护独立副本，支持 2、4、8 个进程和不等长的首维分片。
+
+|模式|BF16 发布|AdamW 一阶与二阶动量|
+|---|---|---|
+|`shared`|单机共享|主存|
+|`ssd_shared`|单机共享|分块写入 SSD，按比例常驻主存|
+|`ssd_delta`|进程间交换变化位置与新值|同上|
+
+加上 `verify_` 前缀可以按完整 AdamW 更新核对 BF16 的每一位。共享模式下 `PUBLISH=full` 等完整更新结束后再发布；`PUBLISH=early` 使用候选筛选和后台更新。默认提前发布。两种方式采用相同的状态存储和分块。下面的对照使用每个采样实例两卡，按本页开头设置模型和训练、测试数据。
+
+```bash
+export MOMENT_DIR=/mnt/nvme/adamw
+mkdir -p "$MOMENT_DIR"
+export THREADS=8
+run=examples/grpo_trainer/run_early_release.sh
+args=(trainer.nnodes=1 trainer.n_gpus_per_node=4 actor_rollout_ref.rollout.tensor_model_parallel_size=2 data.shuffle=False)
+KEEP_PCT=50 STEPS=2 bash "$run" verify_ssd_shared "${args[@]}"
+for pct in 0 25 50 70; do
+    for publication in full early; do
+        PUBLISH="$publication" KEEP_PCT="$pct" STEPS=10 bash "$run" ssd_shared "${args[@]}"
+    done
+done
+```
+
+`MOMENT_DIR` 支持用逗号分隔的多个本地目录，按进程编号轮转分配。每个进程使用独立临时文件；Linux 文件系统需要支持直接 I/O。每个块的两份动量一起放置，`KEEP_PCT` 为主存留存的目标百分比，按整块取舍。默认 0。文件用于当前训练的工作空间。保存检查点时优化器会在主存中重建完整状态，恢复时按当前比例重新分配动量。学习率发生变化时，根据新超参数重新计算候选。
+
+`policy_release` 记录每个进程的 `retained_bytes`、`ssd_file_bytes`、`ssd_read_bytes` 和 `ssd_write_bytes`。比较训练吞吐时将最后一次后台更新的等待计入总时间。可用以下命令在 Linux 上独立验证动量、权重、学习率变化和检查点恢复。
+
+```bash
+MOMENT_DIR=/mnt/nvme/adamw torchrun --standalone --nproc-per-node=4 tests/workers/check_shared_ssd.py
+```
