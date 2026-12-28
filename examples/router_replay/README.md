@@ -87,6 +87,40 @@ token's expert outputs and input gradients are summed. BF16 updates can
 therefore differ from `logical`. The inverse-gather backward applies only to
 the one-to-one reordering, never to Megatron's original top-k token expansion.
 
+### EP16 training with matched communication and recomputation
+
+The three layouts below use identical host relay, per-device coalescing,
+index-only combine, local expert checkpointing and chunked BF16 log probabilities.
+Set the same TP2, EP16 and expert TP1 configuration on both nodes, with contiguous
+groups of eight EP ranks. Keep the optimizer resident, enable grouped GEMM and
+gradient accumulation fusion, and disable overlapped DDP gradient reduction,
+parameter gathering and fused token permutation. Use selective `core_attn`
+recomputation without an additional MoE checkpoint.
+
+| `expert_replica_permutation` | Layout |
+| --- | --- |
+| `numbered_relay_experts` | Keep the original expert numbering with no replicas. |
+| `static_relay_experts` | Use the first R3 update to place heavy experts first on the least loaded rank with free slots. Keep that layout across updates. |
+| `compact_relay_experts` | Update the layout at step 1 and every tenth step, refresh replicas and merge their gradients. |
+
+Use the following actor engine options. Change only the permutation to compare layouts.
+
+```yaml
+router_replay:
+  mode: R3
+expert_replica_placement: hcc_overlap
+expert_replica_permutation: static_relay_experts
+expert_replica_grad_bucket_layers: 4
+expert_replica_grad_schedule: split
+```
+
+Only the replicated layout allocates replica slots and gradient buckets. Static
+placement moves the BF16 weights, FP32 masters and Adam moments together.
+Weight export restores logical expert IDs. Checkpoints use logical order, and
+the first training batch after loading a checkpoint determines the new static
+layout. A save during an uninterrupted run preserves the fitted assignment.
+Changing the expert layout can change BF16 accumulation order.
+
 ## Configuration
 
 ### RouterReplayConfig Parameters
@@ -158,3 +192,41 @@ capture path only produces a correctly-sized buffer starting from **vLLM `>= 0.2
 an actionable error when `enable_rollout_routing_replay=True`, instead of crashing
 later inside vLLM.
 
+
+### Replay the routed expert stack on two hosts
+
+The EP16 benchmark uses archived routing assignments and independent BF16
+weights for each logical expert and layer. It measures dispatch, both projections,
+backward propagation, replica refresh and gradient merge. The three layouts
+share the same relay and activation checkpointing. The benchmark excludes
+attention, placement planning, primary migration and optimizer steps.
+
+Use matching rank-local paths on both hosts. The input is the
+[experiment 45 metadata](https://github.com/kimchou825/KC/tree/main/experiments/redundant-experts/ep45)
+and the matching local archives containing `001.npz` through `012.npz`.
+Set `METADATA` to the directory containing `results/` and `ARCHIVES` to
+the parent of the four model archives. Prepare once, then share the plans or
+copy them to both hosts. Run the following from the veRL checkout.
+
+```bash
+export PYTHONPATH="$PWD:${PYTHONPATH:-}"
+bench=examples/router_replay/ep16
+python3 "$bench/prepare.py" "$METADATA" "$ARCHIVES" "$PLANS" granite q3b q35b ds
+```
+
+Launch one command per node, setting `NODE_RANK` to 0 and 1 respectively.
+Use a new shared output directory for each run. Alternatively collect the
+sixteen rank logs in one directory before summarizing.
+
+```bash
+torchrun --nnodes=2 --nproc-per-node=8 --node-rank="$NODE_RANK" \
+  --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" \
+  "$bench/train.py" "$PLANS" "$OUT" granite q3b q35b ds
+python3 "$bench/summary.py" "$OUT"
+```
+
+Each batch runs once for numerical checks, then in forward and reverse layout
+order. On batch 4 the pipelined gradient merge is checked against a serial
+exchange. DeepSeek checks one primary per layer per GPU. The other models check
+all primary projection gradients. The summary uses total route positions
+divided by the sum of slowest-rank times.
