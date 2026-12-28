@@ -97,6 +97,7 @@ setup(
             "trainer/config/*.yaml",
             "trainer/config/*/*.yaml",
             "experimental/*/config/*.yaml",
+            "workers/engine/fsdp/bf16_candidates.cpp",
         ],
     },
     include_package_data=True,
