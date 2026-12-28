@@ -369,13 +369,33 @@ class CheckpointedExperts(torch.nn.Module):
 
         def run(compact, probabilities):
             expanded = compact.index_select(0, order)
-            if expanded.requires_grad:
+            if expanded.requires_grad and self.block.ready is not None:
                 expanded.register_hook(self.block.ready)
             values, bias = self.experts(expanded, counts, probabilities)
             assert bias is None
             return values
 
         return tensor_parallel.checkpoint(run, False, rows, scores), None
+
+
+def static_placement(counts, size):
+    """Greedily balance the first R3 batch while keeping equal numbers of primary slots."""
+    layers, experts = counts.shape
+    if experts % size:
+        raise ValueError("The number of experts must be divisible by EP")
+    width = experts // size
+    layout = np.empty((layers, size, width), dtype=np.int64)
+    for layer, row in enumerate(counts):
+        loads = np.zeros(size, dtype=np.int64)
+        used = np.zeros(size, dtype=np.int64)
+        for expert in np.argsort(-row, kind="stable"):
+            rank = loads.argmin()
+            layout[layer, rank, used[rank]] = expert
+            used[rank] += 1
+            loads[rank] += row[expert]
+            if used[rank] == width:
+                loads[rank] = np.iinfo(np.int64).max
+    return layout
 
 
 class Block:
@@ -385,17 +405,24 @@ class Block:
         dispatcher.block = self
         self.owner = controller
         self.group = controller.group
-        self.ext = layer.submodules.experts(width + 1, layer.config, pg_collection=pg, name=None)
+        self.ext = self.native
+        if controller.primary_only:
+            self.affinity_map = None
+            self.ready = None
+        else:
+            self.ext = layer.submodules.experts(width + 1, layer.config, pg_collection=pg, name=None)
         self.params = []
         self.extra = []
         for kind in ("linear_fc1", "linear_fc2"):
             old, new = getattr(self.native, kind), getattr(self.ext, kind)
             params = [getattr(old, f"weight{i}") for i in range(width)]
+            self.params.append(params)
+            if controller.primary_only:
+                continue
             for i, p in enumerate(params):
                 setattr(new, f"weight{i}", p)
             extra = getattr(new, f"weight{width}")
             extra.main_grad = torch.zeros_like(extra, dtype=params[0].main_grad.dtype)
-            self.params.append(params)
             self.extra.append(extra)
         self.checkpointed = CheckpointedExperts(self) if controller.checkpoint_experts else None
         self.current = controller.identity
@@ -562,7 +589,7 @@ def dispatcher_type():
 
         def dispatch_postprocess(self, *args, **kwargs):
             x, c, p = super().dispatch_postprocess(*args, **kwargs)
-            if self.block.owner.training and x.requires_grad:
+            if self.block.owner.training and x.requires_grad and self.block.ready is not None:
                 x.register_hook(self.block.ready)
             if self.block.owner.permutation == "fused_split":
                 # The dispatcher has already synchronized the CPU expert counts.
@@ -664,8 +691,11 @@ def affinity_dispatcher_type(base):
             old = local.new_empty((self.ep_size, self.num_experts))
             # Replace the normal dispatch metadata gather; no second collective.
             dist.all_gather_into_tensor(old, local.unsqueeze(0), group=self.ep_group)
-            ids, owner = self.block.affinity_map
-            new = local_quotas(old, owner, ids, self.block.owner.refill)
+            if self.block.affinity_map is None:
+                new = old
+            else:
+                ids, owner = self.block.affinity_map
+                new = local_quotas(old, owner, ids, self.block.owner.refill)
             rank = self.ep_group.rank()
             sizes = new[rank]
             send = sizes.view(self.ep_size, self.num_local_experts).sum(1)
@@ -677,9 +707,16 @@ def affinity_dispatcher_type(base):
             self.num_out_tokens = int(local.sum().item())
             self._maybe_update_cuda_sync_point("before_ep_alltoall")
             self.tokens_per_expert = self._maybe_dtoh_and_synchronize("before_permutation_1", here.sum(0))
-            indices, scores = LocalRoutes.apply(
-                routing_map, probs, (ids, owner[rank], sizes), counts, self.num_out_tokens
-            )
+            if self.block.affinity_map is None:
+                from .replica_routes import DispatchRoutes
+
+                indices, scores = DispatchRoutes.apply(
+                    routing_map, probs, self.block.slot_sources, counts, self.num_out_tokens
+                )
+            else:
+                indices, scores = LocalRoutes.apply(
+                    routing_map, probs, (ids, owner[rank], sizes), counts, self.num_out_tokens
+                )
             self.reversed_local_input_permutation_mapping = indices
             if self.block.owner.coalesce:
                 if self.block.owner.relay_group is not None:
@@ -751,7 +788,7 @@ def affinity_dispatcher_type(base):
                 return global_input_tokens, counts, scores
             x = global_input_tokens.index_select(0, order)
             # The parent saw integer indices, so the gradient hook belongs here.
-            if self.block.owner.training and x.requires_grad:
+            if self.block.owner.training and x.requires_grad and self.block.ready is not None:
                 x.register_hook(self.block.ready)
             return x, counts, scores
 
@@ -889,6 +926,7 @@ def local_dispatcher_type(base):
 
 
 class ResidentExperts:
+    primary_only = False
     replica_stream = None
     interval = 10
     buckets = ()
@@ -909,7 +947,9 @@ class ResidentExperts:
         self.tp = pg.tp.size()
         self.share_grad = False
         self.overlap = overlap
-        self.checkpoint_experts = permutation == "compact_relay_experts"
+        self.primary_only = permutation in ("numbered_relay_experts", "static_relay_experts")
+        self.balance_once = permutation == "static_relay_experts"
+        self.checkpoint_experts = self.primary_only or permutation == "compact_relay_experts"
         self.low_memory = self.checkpoint_experts or permutation == "compact_relay_lowmem"
         refresh_layers = {
             "compact_relay_experts": 4,
@@ -925,14 +965,20 @@ class ResidentExperts:
         self.relay_group = None
         self.combine_unique = relay or permutation in ("compact_bidirectional", "compact_bidirectional_refill4")
         self.coalesce = self.combine_unique or permutation in (
-            "compact_coalesce", "compact_coalesce_refresh4", "compact_coalesce_refill4"
+            "compact_coalesce",
+            "compact_coalesce_refresh4",
+            "compact_coalesce_refill4",
         )
         self.refill = relay or permutation in (
-            "compact_refill", "compact_coalesce_refill4", "compact_bidirectional_refill4"
+            "compact_refill",
+            "compact_coalesce_refill4",
+            "compact_bidirectional_refill4",
         )
-        self.dynamic_copies = self.coalesce or self.refill or permutation == "compact_dynamic" or refresh_layers > 1
+        self.dynamic_copies = not self.primary_only and (
+            self.coalesce or self.refill or permutation == "compact_dynamic" or refresh_layers > 1
+        )
         self.topology_aware = self.dynamic_copies or permutation == "compact_topology"
-        self.affinity = self.topology_aware or permutation == "compact_affinity"
+        self.affinity = self.primary_only or self.topology_aware or permutation == "compact_affinity"
         self.retain_placement = self.affinity or permutation == "compact_retained"
         compact = permutation == "compact" or self.retain_placement
         self.local_replica = permutation == "fused_local"
@@ -973,8 +1019,9 @@ class ResidentExperts:
         self.width = cfg.num_moe_experts // self.size
         self.identity = np.arange(cfg.num_moe_experts).reshape(self.size, self.width)
         physical = copy.copy(cfg)
-        physical.num_moe_experts += self.size
-        local = self.width + 1
+        if not self.primary_only:
+            physical.num_moe_experts += self.size
+        local = physical.num_moe_experts // self.size
         slots = list(range(pg.ep.rank() * local, (pg.ep.rank() + 1) * local))
         dispatcher = dispatcher_type()
         if self.affinity:
@@ -1019,7 +1066,7 @@ class ResidentExperts:
         finalize = cfg.finalize_model_grads_func
 
         def finish(*args, **kwargs):
-            if self.training:
+            if self.training and not self.primary_only:
                 if self.overlap:
                     self.device_module.current_stream().wait_stream(self.stream)
                 elif not self.share_grad:
@@ -1033,6 +1080,7 @@ class ResidentExperts:
                     or any(b.remaining for b in self.blocks)
                 ):
                     raise RuntimeError("Incomplete expert gradient accumulation")
+            if self.training:
                 self.detach()
             return finalize(*args, **kwargs)
 
@@ -1087,6 +1135,8 @@ class ResidentExperts:
 
     def share_replica_gradients(self, bucket_layers=1, schedule="ready"):
         """Reuse FC1/FC2 replica gradients across layers, merging after each microbatch."""
+        if self.primary_only:
+            return
         if self.training or self.inflight is not None or self.deferred is not None:
             raise ValueError("Sharing replica gradients requires idle expert layers")
         if schedule not in ("ready", "fc2_early", "prev_layer", "split"):
@@ -1147,12 +1197,14 @@ class ResidentExperts:
         self.history.zero_()
         self.layout = None
         self.full_layout = None
+        self.static_layout = None
         for b in self.blocks:
             b.current = self.identity
 
     def logical_weights(self, tensors):
         """Map the Qwen3 MoE bridge's global physical expert names back to logical IDs."""
-        mapping = self.layout[:, :, :-1].reshape(len(self.blocks), -1)
+        primary = self.layout if self.primary_only else self.layout[:, :, :-1]
+        mapping = primary.reshape(len(self.blocks), -1)
         for name, tensor in tensors:
             if ".mlp.experts." in name:
                 prefix, suffix = name.split(".mlp.experts.")
@@ -1165,7 +1217,10 @@ class ResidentExperts:
         self.detach()
         for b in self.blocks:
             b.migrate(self.identity)
+        # Saving the logical checkpoint must not refit the static policy on a later batch.
+        cached = self.static_layout if self.primary_only else None
         self.reset()
+        self.static_layout = cached
 
     @torch.no_grad()
     def schedule(self, data):
@@ -1176,6 +1231,13 @@ class ResidentExperts:
     @torch.no_grad()
     def plan(self, data):
         """Decide before touching optimizer state, which may still be on the host."""
+        if self.primary_only:
+            if self.layout is not None:
+                return
+            if self.static_layout is not None:
+                return self.static_layout
+            if not self.balance_once:
+                return np.broadcast_to(self.identity, (len(self.blocks), *self.identity.shape)).copy()
         self.step += 1
         self.window_steps += 1
         lens = data["input_ids"].offsets().diff().tolist()
@@ -1193,6 +1255,13 @@ class ResidentExperts:
                     .to(device=self.history.device, dtype=torch.long)
                 )
                 self.history.scatter_add_(1, ids, torch.ones_like(ids))
+        if self.primary_only:
+            # TP peers see identical logical IDs. Scaling all counts by TP preserves the sort.
+            dist.all_reduce(self.history, group=self.ep)
+            self.static_layout = static_placement(self.history.cpu().numpy(), self.size)
+            self.history.zero_()
+            self.stats["scheduled"] = True
+            return self.static_layout
         if self.step != 1 and self.step % self.interval:
             return
         if self.topology_aware:
@@ -1286,6 +1355,12 @@ class ResidentExperts:
 
     @torch.no_grad()
     def place(self, proposed):
+        if self.primary_only:
+            for block, target in zip(self.blocks, proposed, strict=True):
+                self.stats["moved"] += block.migrate(target)
+                block.slot_sources = torch.as_tensor(target.ravel(), device=self.history.device)
+            self.layout = proposed
+            return
         if self.retain_placement:
             return self.place_retained(proposed)
         self.layout = proposed
@@ -1324,6 +1399,8 @@ class ResidentExperts:
             for p in b.extra:
                 p.grad = None
                 p.main_grad.zero_()
+        if self.primary_only:
+            return
         if self.overlap:
             self.stream.wait_stream(self.device_module.current_stream())
             with self.device_module.stream(self.stream):

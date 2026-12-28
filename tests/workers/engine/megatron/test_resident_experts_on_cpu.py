@@ -37,6 +37,7 @@ from utils.resident_experts import (  # noqa: E402
     migration_plan,
     physical_routes,
     solve,
+    static_placement,
     window_loads,
 )
 
@@ -211,10 +212,64 @@ def run_rank(rank, rendezvous):
     b.migrate(logical)
     for e, w in zip(logical[rank], main, strict=True):
         torch.testing.assert_close(w, ref[e], rtol=0, atol=0)
+    check_primary_placement(b, logical, main, local_opt, ref, ref_opt, rank)
     check_shared_gradients(rank, False)
     check_shared_gradients(rank, True)
     check_packed_gradients(rank)
     dist.destroy_process_group()
+
+
+def check_primary_placement(block, logical, main, optimizer, ref, ref_opt, rank):
+    """A no-copy layout moves BF16, masters and moments once, including across a save."""
+    controller = ResidentExperts.__new__(ResidentExperts)
+    controller.blocks = [block]
+    controller.primary_only = True
+    controller.balance_once = True
+    controller.ep = dist.group.WORLD
+    controller.size = 2
+    controller.retain_placement = True
+    controller.identity = logical
+    controller.history = torch.zeros((1, 4), dtype=torch.long)
+    block.original = block.native = None
+    block.layer = SimpleNamespace()
+    controller.reset()
+    controller.stats = {"moved": 0}
+    batch = {
+        "input_ids": torch.nested.as_nested_tensor([torch.arange(5)], layout=torch.jagged),
+        "routed_experts": torch.tensor([[[[3, 2]], [[3, 2]], [[3, 1]], [[2, 3]], [[0, 1]]]]),
+    }
+    controller.schedule(batch)
+    expected = static_placement(np.array([[0, 1, 3, 4]]), 2)
+    np.testing.assert_array_equal(controller.layout, expected)
+    np.testing.assert_array_equal(block.slot_sources.numpy(), expected.ravel())
+    names = [(f"model.layers.0.mlp.experts.{i}.up_proj.weight", i) for i in range(4)]
+    actual = dict(controller.logical_weights(names))
+    assert [actual[key] for key, _ in names] == expected.ravel().argsort().tolist()
+    controller.schedule({})
+    for i, expert in enumerate(expected[0, rank]):
+        assert torch.equal(block.params[0][i], ref[expert].bfloat16())
+        assert torch.equal(main[i], ref[expert])
+        for key in ("exp_avg", "exp_avg_sq"):
+            assert torch.equal(optimizer.state[main[i]][key], ref_opt.state[ref[expert]][key])
+    controller.canonicalize()
+    np.testing.assert_array_equal(block.current, logical)
+    controller.schedule({})
+    np.testing.assert_array_equal(controller.layout, expected)
+    controller.canonicalize()
+    controller.reset()
+    controller.balance_once = False
+    controller.schedule({})
+    np.testing.assert_array_equal(block.current, logical)
+
+
+def test_static_placement():
+    for count in (32, 128, 256):
+        rows = np.stack([np.arange(count), np.zeros(count, dtype=int)])
+        layout = static_placement(rows, 16)
+        assert layout.shape == (2, 16, count // 16)
+        for ranks in layout:
+            np.testing.assert_array_equal(np.sort(ranks.ravel()), np.arange(count))
+        assert np.ptp(rows[0][layout[0]].sum(axis=1)) == 0
 
 
 def test_migration():
@@ -335,5 +390,6 @@ if __name__ == "__main__":
     test_stable_placement()
     test_window_loads()
     test_export()
+    test_static_placement()
     test_migration()
     print("Two ranks, 11 AdamW updates, migration, export and shared gradients passed.")

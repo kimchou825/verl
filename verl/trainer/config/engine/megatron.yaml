@@ -29,6 +29,7 @@ expert_replica_grad_schedule: ready
 # compact_relay_lowmem also keeps only return indices and uses chunked FP32 log-probability calculations.
 # Pair it with selective core_attn + moe_act or full uniform layer recomputation.
 # compact_relay_experts checkpoints the local expert MLP with compact rows. Use core_attn recomputation only.
+# numbered_relay_experts and static_relay_experts use the same relay path without replica slots.
 expert_replica_permutation: logical
 
 # expert tensor parallel size (null to be same as TP)
